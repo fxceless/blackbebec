@@ -373,6 +373,11 @@ pub struct Stats {
     pub compacted: u64,
     pub compacted_saved: u64,
     pub pools_freed: u64,
+    pub fence_freed: u64,
+    pub fence_freed_bytes: u64,
+    pub fence_held: u64,
+    pub fence_buffers: u64,
+    pub fence_buffer_bytes: u64,
 }
 
 /// What one [`Native::record`] did.
@@ -520,6 +525,40 @@ fn rt_pool_idle() -> u64 {
     if trim_on() { POOL_IDLE_TRIM } else { POOL_IDLE_OLD }
 }
 
+fn fence_free_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_FENCE_FREE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+enum Held {
+    Range(usize, u64, u64),
+    Buffer(ID3D12Resource),
+}
+
+struct Dropped<H> {
+    dropped: u64,
+    due: u64,
+    fence: u64,
+    clear: Option<u64>,
+    bytes: u64,
+    held: H,
+}
+
+impl<H> Dropped<H> {
+    fn step(&mut self, on: bool, now: u64, after: u64, oldest_top: Option<u64>, stamp: u64, past: impl Fn(u64) -> bool) -> Option<bool> {
+        if self.due <= now.saturating_sub(after) && past(self.fence) {
+            return Some(false);
+        }
+        if !on {
+            return None;
+        }
+        if self.clear.is_none() && now > self.dropped && oldest_top.is_none_or(|b| b > self.dropped) {
+            self.clear = Some(stamp);
+        }
+        self.clear.is_some_and(past).then_some(true)
+    }
+}
+
 struct CompactPending {
     readback: ID3D12Resource,
     items: Vec<(u64, u64, u64)>,
@@ -564,6 +603,7 @@ pub struct Native {
     compacting: VecDeque<Compacting>,
     retired: Vec<(u64, u64, ID3D12Resource)>,
     retired_ranges: Vec<(u64, u64, usize, u64, u64)>,
+    dropped: Vec<Dropped<Held>>,
     now: u64,
     /// See [`MARKS`]: the buffer the instances pass marks in, zeros to clear
     /// its second part with, the copy of it not read yet (with its count),
@@ -635,6 +675,7 @@ impl Native {
             compacting: VecDeque::new(),
             retired: Vec::new(),
             retired_ranges: Vec::new(),
+            dropped: Vec::new(),
             now: 0,
             marks,
             zeros,
@@ -669,7 +710,48 @@ impl Native {
         self.now += 1;
         self.commit_compact();
         let due = self.now.saturating_sub(after);
-        self.retired.retain(|r| r.0 > due || !crate::host::retired_past(r.1));
+        let fence_free = fence_free_on();
+        if fence_free {
+            let now = self.now;
+            let mut early = (0u64, 0u64);
+            self.retired.retain(|r| {
+                let past = crate::host::retired_past(r.1);
+                if past && r.0 > due && r.0 <= now {
+                    early = (early.0 + 1, early.1 + unsafe { r.2.GetDesc() }.Width);
+                    return false;
+                }
+                r.0 > due || !past
+            });
+            self.stats.fence_buffers += early.0;
+            self.stats.fence_buffer_bytes += early.1;
+        } else {
+            self.retired.retain(|r| r.0 > due || !crate::host::retired_past(r.1));
+        }
+        if !self.dropped.is_empty() {
+            let oldest_top = self.tops.values().map(|t| t.built).min();
+            let stamp = crate::host::retire_stamp();
+            let now = self.now;
+            for mut d in std::mem::take(&mut self.dropped) {
+                match d.step(fence_free, now, after, oldest_top, stamp, crate::host::retired_past) {
+                    None => self.dropped.push(d),
+                    Some(early) => {
+                        if early {
+                            self.stats.fence_freed += 1;
+                            self.stats.fence_freed_bytes += d.bytes;
+                            self.stats.fence_held += now - d.dropped;
+                        }
+                        match d.held {
+                            Held::Range(pool, off, len) => {
+                                if let Some(Some(p)) = self.pools.get_mut(pool) {
+                                    p.ranges.free(off, len);
+                                }
+                            }
+                            Held::Buffer(r) => drop(r),
+                        }
+                    }
+                }
+            }
+        }
         let mut kept = Vec::new();
         for (at, fence, pool, off, len) in std::mem::take(&mut self.retired_ranges) {
             if at > due || !crate::host::retired_past(fence) {
@@ -684,7 +766,7 @@ impl Native {
         let now = self.now;
         for (idx, slot) in self.pools.iter_mut().enumerate() {
             let Some(p) = slot.as_mut() else { continue };
-            let empty = p.ranges.free_bytes() == p.bytes && !self.retired_ranges.iter().any(|r| r.2 == idx);
+            let empty = p.ranges.free_bytes() == p.bytes && !self.retired_ranges.iter().any(|r| r.2 == idx) && !self.dropped.iter().any(|d| matches!(d.held, Held::Range(k, _, _) if k == idx));
             if empty {
                 let since = *p.idle.get_or_insert(now);
                 let wait = if p.temp { 16 } else { pool_idle };
@@ -789,12 +871,7 @@ impl Native {
             self.gone.insert(va, (b.leaves, b.opacity));
             self.stats.structure_bytes -= b.size;
             let when = self.now + kept;
-            let fence = crate::host::retire_stamp();
-            match b.slot {
-                Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, b.size)),
-                None => self.retired.push((when, fence, b.resource)),
-            }
-            self.lookup_dirty = true;
+            self.hold(b, when);
             self.stats.given_up += 1;
         }
     }
@@ -825,7 +902,7 @@ impl Native {
                 }
             }
         }
-        let waiting_ranges: u64 = self.retired_ranges.iter().map(|r| r.4).sum();
+        let waiting_ranges: u64 = self.retired_ranges.iter().map(|r| r.4).sum::<u64>() + self.dropped.iter().filter(|d| matches!(d.held, Held::Range(..))).map(|d| d.bytes).sum::<u64>();
         let live_pools: Vec<&Pool> = self.pools.iter().flatten().collect();
         let in_pools = live_pools.iter().map(|p| p.bytes).sum::<u64>();
         let holes = live_pools.iter().map(|p| p.ranges.free_bytes()).sum::<u64>();
@@ -838,7 +915,19 @@ impl Native {
             .map(|(c, name)| format!("{name} {} pools {} MB ({} MB live, {} MB holes)", c.0, c.1 >> 20, c.2 >> 20, c.3 >> 20))
             .collect();
         let tops: u64 = self.tops.values().map(|t| width(&t.resource) + width(&t.descs)).sum();
-        let waiting: u64 = self.retired.iter().map(|r| width(&r.2)).sum();
+        let waiting: u64 = self.retired.iter().map(|r| width(&r.2)).sum::<u64>()
+            + self.dropped.iter().filter_map(|d| if let Held::Buffer(r) = &d.held { Some(width(r)) } else { None }).sum::<u64>();
+        let s = &self.stats;
+        let fence = format!(
+            "; given back by the fence since the start (BLACKBEBE_RT_FENCE_FREE={}): {} bottom levels {} MB before the old {} counts ({:.1} counts after their drop on average), {} buffers {} MB before their 16 counts",
+            u8::from(fence_free_on()),
+            s.fence_freed,
+            s.fence_freed_bytes >> 20,
+            rt_kept() + 16,
+            s.fence_held as f64 / s.fence_freed.max(1) as f64,
+            s.fence_buffers,
+            s.fence_buffer_bytes >> 20
+        );
         let size = |s: &Option<(ID3D12Resource, u64, u64)>| s.as_ref().map_or(0, |s| s.1);
         format!(
             "{} bottom levels: {} MB in {} pools ({} MB live, {} MB waiting for the card, {} MB holes; {} pools under a quarter full), {} MB in {} buffers of their own; {} top levels {} MB; {} MB of buffers waiting to be released; vertices {} MB, scratch {} MB, postbuild {} MB (BLACKBEBE_RT_BUILD_GROUP_MB={}); pool classes (BLACKBEBE_RT_POOL_CLASSES={}): {}",
@@ -860,7 +949,7 @@ impl Native {
             build_group_cap() >> 20,
             u8::from(classes_on()),
             classes.join(", ")
-        )
+        ) + &fence
     }
 
     /// For tests: the counts of [`Native::tick`] so far.
@@ -984,10 +1073,22 @@ impl Native {
 
     fn drop_bottom_at(&mut self, b: Bottom, when: u64) {
         self.stats.structure_bytes = self.stats.structure_bytes.saturating_sub(b.size);
+        self.hold(b, when);
+    }
+
+    fn hold(&mut self, b: Bottom, when: u64) {
         let fence = crate::host::retire_stamp();
-        match b.slot {
-            Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, b.size)),
-            None => self.retired.push((when, fence, b.resource)),
+        if fence_free_on() {
+            let held = match b.slot {
+                Some((pool, off)) => Held::Range(pool, off, b.size),
+                None => Held::Buffer(b.resource),
+            };
+            self.dropped.push(Dropped { dropped: self.now, due: when, fence, clear: None, bytes: b.size, held });
+        } else {
+            match b.slot {
+                Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, b.size)),
+                None => self.retired.push((when, fence, b.resource)),
+            }
         }
         self.lookup_dirty = true;
     }
@@ -1817,6 +1918,51 @@ pub(crate) fn record_with_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dropped() -> Dropped<()> {
+        Dropped { dropped: 10, due: 58, fence: 100, clear: None, bytes: 1 << 20, held: () }
+    }
+
+    #[test]
+    fn fence_free_waits_until_every_top_level_is_built_again() {
+        let mut d = dropped();
+        let past = |finished: u64| move |s: u64| s <= finished;
+        for now in 11..20 {
+            assert_eq!(d.step(true, now, 16, Some(9), 100 + now, past(u64::MAX)), None, "count {now}");
+        }
+        assert_eq!(d.clear, None);
+        assert_eq!(d.step(true, 20, 16, Some(10), 120, past(u64::MAX)), None);
+        assert_eq!(d.step(true, 21, 16, Some(11), 121, past(120)), None);
+        assert_eq!(d.clear, Some(121));
+        assert_eq!(d.step(true, 22, 16, Some(21), 122, past(120)), None);
+        assert_eq!(d.step(true, 23, 16, Some(22), 123, past(121)), Some(true), "fence past the stamp: before the old count 58");
+    }
+
+    #[test]
+    fn fence_free_never_before_the_fence() {
+        let mut d = dropped();
+        let finished = 99;
+        for now in 11..58 + 16 + 50 {
+            assert_eq!(d.step(true, now, 16, None, 100 + now, |s| s <= finished), None, "count {now}");
+        }
+        assert_eq!(d.clear, Some(111));
+        let mut d = dropped();
+        assert_eq!(d.step(true, 10, 16, None, 110, |_| true), None);
+        assert_eq!(d.clear, None);
+    }
+
+    #[test]
+    fn fence_free_off_is_the_old_rule() {
+        let mut d = dropped();
+        for now in 11..58 + 16 {
+            assert_eq!(d.step(false, now, 16, Some(now - 1), 200, |_| true), None, "count {now}");
+        }
+        assert_eq!(d.clear, None);
+        assert_eq!(d.step(false, 58 + 16, 16, Some(60), 200, |s| s <= 100), Some(false));
+        let mut d = dropped();
+        assert_eq!(d.step(true, 58 + 15, 16, Some(9), 200, |s| s <= 100), None);
+        assert_eq!(d.step(true, 58 + 16, 16, Some(9), 200, |s| s <= 100), Some(false));
+    }
 
     #[test]
     fn leaves_and_instances_hlsl_compile() {

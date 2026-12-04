@@ -361,11 +361,63 @@ pub(crate) fn keep_first(device: &ID3D12Device, object: &impl Interface) {
     if !*ON.get_or_init(|| std::env::var_os("BLACKBEBE_RESIDENCY_PRIORITY").is_none_or(|v| v != "0")) {
         return;
     }
-    let set = device.cast::<ID3D12Device1>().and_then(|device| {
-        let object: ID3D12Pageable = object.cast()?;
+    let tiers = residency_tiers();
+    let set = device.cast::<ID3D12Device1>().and_then(|device1| {
+        let pageable: ID3D12Pageable = object.cast()?;
+        let priority = if tiers {
+            let bytes = pageable_bytes(device, object);
+            TIERS[0].fetch_add(1, Ordering::Relaxed);
+            TIERS[1].fetch_add(bytes, Ordering::Relaxed);
+            D3D12_RESIDENCY_PRIORITY(tiered_priority(D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32, bytes) as i32)
+        } else {
+            D3D12_RESIDENCY_PRIORITY_HIGH
+        };
         // SAFETY: one live object of the device's and one priority.
-        unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_HIGH) }
+        unsafe { device1.SetResidencyPriority(1, &Some(pageable), &priority) }
     });
+    KEPT_FIRST[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) static TIERS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn residency_tiers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_RESIDENCY_TIERS").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn tiered_priority(base: u32, bytes: u64) -> u32 {
+    const TEN_MB: u64 = 10 << 20;
+    (base & !0xFFFF) | (bytes / TEN_MB).min(0xFFFF) as u32
+}
+
+fn pageable_bytes(device: &ID3D12Device, object: &impl Interface) -> u64 {
+    if let Ok(heap) = object.cast::<ID3D12Heap>() {
+        return unsafe { heap.GetDesc() }.SizeInBytes;
+    }
+    if let Ok(resource) = object.cast::<ID3D12Resource>() {
+        let desc = unsafe { resource.GetDesc() };
+        return unsafe { device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+    }
+    0
+}
+
+pub(crate) fn keep_tiles(device: &ID3D12Device, heap: &ID3D12Heap, bytes: u64) {
+    if !residency_tiers() {
+        keep_first(device, heap);
+        return;
+    }
+    if std::env::var_os("BLACKBEBE_RESIDENCY_PRIORITY").is_some_and(|v| v == "0") {
+        return;
+    }
+    let set = device.cast::<ID3D12Device1>().and_then(|device1| {
+        let pageable: ID3D12Pageable = heap.cast()?;
+        let priority = D3D12_RESIDENCY_PRIORITY(tiered_priority(D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32, bytes) as i32);
+        unsafe { device1.SetResidencyPriority(1, &Some(pageable), &priority) }
+    });
+    if set.is_ok() {
+        TIERS[2].fetch_add(1, Ordering::Relaxed);
+        TIERS[3].fetch_add(bytes, Ordering::Relaxed);
+    }
     KEPT_FIRST[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -879,7 +931,8 @@ fn layer_memory() -> String {
             "{} calls refused); texture ",
             "staging {} MB; the lists' scratch chunks {} MB ({} MB of them kept for the next list) and their other ",
             "upload buffers {} MB; textures the title fills {} MB on the card; objects the card writes given a high ",
-            "residency priority (BLACKBEBE_RESIDENCY_PRIORITY): {}, not taken {}"
+            "residency priority (BLACKBEBE_RESIDENCY_PRIORITY): {}, not taken {}; by tier (BLACKBEBE_RESIDENCY_TIERS): ",
+            "what the card writes {} at HIGH + size order ({} MB), heaps of windows of title memory {} at NORMAL + size order ({} MB)"
         ),
         copies,
         mb(copied),
@@ -899,6 +952,10 @@ fn layer_memory() -> String {
         mb(crate::resource::KINDS[1].load(Relaxed)),
         KEPT_FIRST[0].load(Relaxed),
         KEPT_FIRST[1].load(Relaxed),
+        TIERS[0].load(Relaxed),
+        mb(TIERS[1].load(Relaxed)),
+        TIERS[2].load(Relaxed),
+        mb(TIERS[3].load(Relaxed)),
     )
 }
 
@@ -11207,6 +11264,29 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod residency_tier_tests {
+    use super::tiered_priority;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn tiers_follow_the_default_order() {
+        let high = D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32;
+        let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+        let maximum = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
+        assert_eq!((normal, high, maximum), (0x7800_0000, 0xa001_0000, 0xc800_0000));
+        assert_eq!(tiered_priority(high, 0), high);
+        assert_eq!(tiered_priority(high, (10 << 20) - 1), high);
+        assert_eq!(tiered_priority(high, 10 << 20), high | 1);
+        assert_eq!(tiered_priority(high, 1 << 30), high | 102);
+        assert_eq!(tiered_priority(normal, 64 << 20), normal | 6);
+        assert_eq!(tiered_priority(high, u64::MAX), high | 0xFFFF);
+        assert!(tiered_priority(high, u64::MAX) < maximum);
+        assert!(tiered_priority(normal, u64::MAX) < tiered_priority(high, 0));
+        assert!(tiered_priority(high, 800 << 20) > tiered_priority(high, 30 << 20));
     }
 }
 

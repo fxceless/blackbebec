@@ -553,6 +553,7 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    shared: Vec<(usize, u64, crate::descriptor::host::TableKey)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -572,6 +573,9 @@ impl Drop for State {
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        for &(heap, id, key) in &self.shared {
+            crate::descriptor::unshare_dynamic(heap, id, key);
+        }
     }
 }
 
@@ -588,7 +592,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -597,6 +601,9 @@ impl State {
         }
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+        for (heap, id, key) in self.shared.drain(..) {
+            crate::descriptor::unshare_dynamic(heap, id, key);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -4566,6 +4573,18 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            let share = crate::descriptor::host::table_share() && !group.has_cbv;
+            if share
+                && let Some(first) = host.share_take(key, |k| {
+                    crate::descriptor::host::slot_check(crate::descriptor::view(table + u64::from(k) * 32).as_ref())
+                })
+            {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                self.shared.push((std::ptr::from_ref(heap) as usize, host.id(), key));
+                self.shared_table_read(list, host, heap, table, n, group, &selected);
+                made.push((slot, first * 32));
+                continue;
+            }
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic_wait(n)
@@ -4578,6 +4597,11 @@ impl State {
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+            let checks: Option<Vec<_>> = share.then(|| {
+                (0..n)
+                    .map(|k| crate::descriptor::host::slot_check(crate::descriptor::view(table + u64::from(k) * 32).as_ref()))
+                    .collect()
+            });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4689,9 +4713,63 @@ impl State {
                     }
                 }
             }
+            fresh_census(group.has_cbv, n, false);
+            if let Some(checks) = checks {
+                if host.share_offer(key, first, n, checks) {
+                    fresh_census(false, n, true);
+                    if let Some(at) = self.dynamic.iter().rposition(|d| d.2 == first && d.1 == host.id()) {
+                        self.dynamic.remove(at);
+                    }
+                    self.shared.push((std::ptr::from_ref(heap) as usize, host.id(), key));
+                }
+            }
             made.push((slot, first * 32));
         }
         made
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_table_read(
+        &self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        table: u64,
+        n: u32,
+        group: &TableGroup,
+        selected: &[u32],
+    ) {
+        let title_first = heap.index(table).filter(|first| first + n <= host.count());
+        if let Some(title) = title_first {
+            for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                host.slot_tabled(title + k);
+            }
+        }
+        let depth_before = TESTED_DEPTH.get();
+        TESTED_DEPTH.set((depth_before.0, false));
+        for k in 0..n {
+            let handle = table + u64::from(k) * 32;
+            let Some(view) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let kind = group
+                .entry(k)
+                .map(|u| u.kind)
+                .or_else(|| selected.binary_search(&k).ok().and_then(|_| view_kind(&view)));
+            if let Some(kind) = kind {
+                readable(list, kind, &view);
+            }
+            if let Some(title) = title_first
+                && crate::descriptor::host::is_texture_view(&view)
+            {
+                host.texture_slot_tabled(title + k, kind.is_some());
+                if kind.is_some() {
+                    host.mirror_after(list, title + k, handle);
+                }
+            }
+        }
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -5472,6 +5550,17 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
+fn fresh_census(cbv: bool, n: u32, offered: bool) {
+    use crate::descriptor::host::FRESH_CENSUS as C;
+    let at = if offered { 4 } else if cbv { 0 } else { 2 };
+    C[at].fetch_add(1, Ordering::Relaxed);
+    C[at + 1].fetch_add(u64::from(n), Ordering::Relaxed);
+    if !offered && n > 128 {
+        C[6].fetch_add(1, Ordering::Relaxed);
+        C[7].fetch_add(u64::from(n), Ordering::Relaxed);
+    }
+}
+
 struct FreshTable {
     first: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that

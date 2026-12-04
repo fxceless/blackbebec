@@ -190,6 +190,7 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     given: std::sync::Condvar,
     released: std::sync::atomic::AtomicU64,
+    shared: Mutex<SharedTables>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`blackbebe_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -2072,6 +2073,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             given: std::sync::Condvar::new(),
             released: std::sync::atomic::AtomicU64::new(0),
+            shared: Mutex::default(),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2295,6 +2297,24 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    pub(crate) fn share_take(&self, key: TableKey, now: impl FnMut(u32) -> SlotCheck) -> Option<u32> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).take(key, now)
+    }
+
+    pub(crate) fn share_offer(&self, key: TableKey, first: u32, n: u32, checks: Vec<SlotCheck>) -> bool {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).offer(key, first, n, checks)
+    }
+
+    pub(crate) fn share_release(&self, id: u64, key: TableKey) {
+        if id != self.id {
+            return;
+        }
+        let last = self.shared.lock().unwrap_or_else(|e| e.into_inner()).release(key);
+        if let Some((first, n)) = last {
+            self.release(id, first, n);
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3450,8 +3470,11 @@ impl HostHeap {
     }
 
     pub(crate) fn dynamic_wait(&self, n: u32) -> Option<u32> {
+        self.dynamic_wait_within(n, table_wait())
+    }
+
+    fn dynamic_wait_within(&self, n: u32, budget: std::time::Duration) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
-        let budget = table_wait();
         loop {
             let seen = self.released.load(Relaxed);
             if let Some(first) = self.dynamic(n) {
@@ -6865,6 +6888,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_tables_are_given_back_by_their_last_holder() {
+        let v = |t: usize| SlotCheck::View(ViewCheck { texture: t, twin: 0, plane: 0, base: 0, first_shown: u32::MAX });
+        let checks = vec![v(1), SlotCheck::Null, v(2)];
+        let mut s = SharedTables::default();
+        let key = (0x1000, 3, 77);
+        assert_eq!(s.take(key, |_| SlotCheck::Null), None, "nothing shared yet");
+        assert!(s.offer(key, 40, 3, checks.clone()));
+        assert!(!s.offer(key, 90, 3, checks.clone()));
+        let same = |k: u32| checks[k as usize];
+        assert_eq!(s.take(key, same), Some(40));
+        assert_eq!(s.take(key, same), Some(40));
+        assert_eq!(s.take(key, |k| if k == 2 { v(3) } else { checks[k as usize] }), None);
+        assert_eq!(s.release(key), None);
+        assert_eq!(s.release(key), None);
+        assert_eq!(s.release(key), Some((40, 3)));
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.release(key), None, "given back once");
+        assert!(!s.offer(key, 40, 3, vec![v(1), SlotCheck::Unknown, v(2)]));
+        assert!(!s.offer(key, 40, 2, checks.clone()));
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
     fn listed_views_are_used_again_only_when_unchanged() {
         let a = ViewCheck { texture: 0x1000, twin: 0, plane: 0, base: 0, first_shown: u32::MAX };
         assert_eq!(listed_action(Some(a), Some(a)), ListedAction::Reuse);
@@ -6923,9 +6969,10 @@ mod tests {
                 heap.release(heap.id(), all, 8);
             })
         };
-        assert_eq!(heap.dynamic_wait(8), Some(all));
+        let wait = std::time::Duration::from_millis(50);
+        assert_eq!(heap.dynamic_wait_within(8, wait), Some(all));
         giver.join().unwrap();
-        assert_eq!(heap.dynamic_wait(8), None);
+        assert_eq!(heap.dynamic_wait_within(8, wait), None);
     }
 
     #[test]
@@ -7118,6 +7165,81 @@ fn listed_action(then: Option<ViewCheck>, now: Option<ViewCheck>) -> ListedActio
 
 pub(crate) static LIST_VIEW_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+pub(crate) type TableKey = (u64, u32, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SlotCheck {
+    Null,
+    View(ViewCheck),
+    Unknown,
+}
+
+pub(crate) fn slot_check(view: Option<&View>) -> SlotCheck {
+    match view {
+        None => SlotCheck::Null,
+        Some(view) => view_check(view).map_or(SlotCheck::Unknown, SlotCheck::View),
+    }
+}
+
+struct SharedTable {
+    first: u32,
+    n: u32,
+    holders: u32,
+    checks: Vec<SlotCheck>,
+}
+
+#[derive(Default)]
+pub(crate) struct SharedTables {
+    tables: std::collections::HashMap<TableKey, SharedTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl SharedTables {
+    pub(crate) fn take(&mut self, key: TableKey, mut now: impl FnMut(u32) -> SlotCheck) -> Option<u32> {
+        let table = self.tables.get_mut(&key)?;
+        let same = table.checks.iter().enumerate().all(|(k, &then)| then != SlotCheck::Unknown && now(k as u32) == then);
+        if !same {
+            TABLE_SHARE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        table.holders += 1;
+        TABLE_SHARE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TABLE_SHARE_STATS[1].fetch_add(u64::from(table.n), std::sync::atomic::Ordering::Relaxed);
+        Some(table.first)
+    }
+
+    pub(crate) fn offer(&mut self, key: TableKey, first: u32, n: u32, checks: Vec<SlotCheck>) -> bool {
+        if checks.len() != n as usize || checks.contains(&SlotCheck::Unknown) || self.tables.contains_key(&key) {
+            return false;
+        }
+        self.tables.insert(key, SharedTable { first, n, holders: 1, checks });
+        true
+    }
+
+    pub(crate) fn release(&mut self, key: TableKey) -> Option<(u32, u32)> {
+        let table = self.tables.get_mut(&key)?;
+        table.holders = table.holders.saturating_sub(1);
+        if table.holders > 0 {
+            return None;
+        }
+        let table = self.tables.remove(&key)?;
+        Some((table.first, table.n))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.tables.len()
+    }
+}
+
+pub(crate) static TABLE_SHARE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) static FRESH_CENSUS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn table_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_TABLE_SHARE").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn list_views_frame() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_LIST_VIEWS_FRAME").is_none_or(|v| v != "0"))
@@ -7207,7 +7329,7 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 pub(crate) fn table_wait() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("BLACKBEBE_TABLE_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50)
+        std::env::var("BLACKBEBE_TABLE_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     }))
 }
 

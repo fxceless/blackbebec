@@ -160,6 +160,21 @@ pub(crate) fn log(frames: f64) {
     let waited = crate::descriptor::host::TABLE_WAITED_US.swap(0, Relaxed);
     #[cfg(not(windows))]
     let waited = 0u64;
+    #[cfg(windows)]
+    {
+        use crate::descriptor::host::{FRESH_CENSUS, TABLE_SHARE_STATS};
+        let f = frames.max(1.0);
+        let c: Vec<f64> = FRESH_CENSUS.iter().map(|c| c.swap(0, Relaxed) as f64 / f).collect();
+        let s: Vec<f64> = TABLE_SHARE_STATS.iter().map(|c| c.swap(0, Relaxed) as f64 / f).collect();
+        if c[0] + c[2] + s[0] > 0.0 {
+            tracing::info!(
+                "descriptor tables made afresh per frame: {:.0} with a constant buffer ({:.0} slots), {:.0} without ({:.0} slots), \
+                 {:.0} of these shared with the frame's other lists ({:.0} slots), {:.0} of more than 128 slots ({:.0} slots); \
+                 shared tables taken by another list {:.0} ({:.0} slots not asked for), {:.1} found made from something else (BLACKBEBE_TABLE_SHARE)",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], s[0], s[1], s[2]
+            );
+        }
+    }
     if let Some(line) = line(counts, tables, frames) {
         tracing::info!(
             "{line}; {:.2} ms per frame waited for slots given back (BLACKBEBE_TABLE_WAIT)",

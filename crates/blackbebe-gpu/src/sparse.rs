@@ -412,8 +412,7 @@ fn take_ex(device: &ID3D12Device, count: usize, avoid: Option<u32>, allow_grow: 
                 let Some(heap) = made else {
                     break;
                 };
-                // What draws read of title memory: kept on the card ahead of the rest.
-                crate::host::keep_first(device, &heap);
+                crate::host::keep_tiles(device, &heap, u64::from(ht) * TILE as u64);
                 STATS[6].fetch_add(u64::from(ht) * TILE as u64, Ordering::Relaxed);
                 let fresh = Heap { heap, taken: vec![0; (ht / 64) as usize], count: 0 };
                 match pool.iter().position(Option::is_none) {
