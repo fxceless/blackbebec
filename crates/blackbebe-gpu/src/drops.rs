@@ -156,8 +156,15 @@ fn line(counts: [u64; CAUSES], tables: [u64; 4], frames: f64) -> Option<String> 
 /// say, and starts counting anew.
 pub(crate) fn log(frames: f64) {
     let (counts, tables) = ALL.take();
+    #[cfg(windows)]
+    let waited = crate::descriptor::host::TABLE_WAITED_US.swap(0, Relaxed);
+    #[cfg(not(windows))]
+    let waited = 0u64;
     if let Some(line) = line(counts, tables, frames) {
-        tracing::info!("{line}");
+        tracing::info!(
+            "{line}; {:.2} ms per frame waited for slots given back (BLACKBEBE_TABLE_WAIT)",
+            waited as f64 / 1000.0 / frames.max(1.0)
+        );
     }
 }
 

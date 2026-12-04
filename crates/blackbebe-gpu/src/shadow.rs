@@ -3393,6 +3393,72 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+fn card_held(shadow: &Shadow) -> u64 {
+    if shadow.place.is_some() {
+        0
+    } else if shadow.mapped && shadow.window {
+        shadow.len
+    } else if shadow.mapped {
+        shadow.width()
+    } else if let Some(card) = &shadow.card {
+        if shadow.window { card.sparse.as_ref().map_or(card.size, crate::sparse::Tiles::given_bytes) } else { card.size }
+    } else {
+        0
+    }
+}
+
+pub(crate) fn slot_census() -> [u64; 12] {
+    let mut c = [0u64; 12];
+    c[0] = CARD_BYTES[0].load(Ordering::Relaxed);
+    c[1] = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    c[2] = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let spans: Vec<(u64, u64)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for shadow in map.values() {
+            if !seen.insert(Arc::as_ptr(shadow) as usize) {
+                continue;
+            }
+            let bytes = card_held(shadow);
+            c[3] += 1;
+            c[4] += bytes;
+            if shadow.place.is_none()
+                && Arc::strong_count(shadow) == 1
+                && crate::host::references(&shadow.buffer) > 1
+            {
+                c[5] += 1;
+                c[6] += bytes;
+                if crate::host::long_ago(shadow.used.load(Ordering::Relaxed), 30_000, 60) {
+                    c[7] += 1;
+                    c[8] += bytes;
+                }
+            }
+        }
+        map.keys().copied().collect()
+    };
+    let map = buffers_read();
+    for (start, len) in spans {
+        let end = start + len;
+        for (key, entry) in map.range((start, 0)..(end, 0)) {
+            if entry.shadow.as_ref().is_some_and(|s| s.place.is_none()) {
+                c[9] += entry.end.min(end) - key.0;
+            }
+        }
+    }
+    for entry in map.values() {
+        if let Some(shadow) = &entry.shadow
+            && !shadow.window
+        {
+            let bytes = card_held(shadow);
+            if bytes > 0 {
+                c[10] += 1;
+                c[11] += bytes;
+            }
+        }
+    }
+    c
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.

@@ -2446,6 +2446,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    slot_census();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("BLACKBEBE_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2640,6 +2641,103 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn slot_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const EVERY_MS: u64 = 5000;
+    const PART: usize = 4096;
+    const PROBES: usize = 4096;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BLACKBEBE_SLOT_CENSUS").is_none_or(|v| v != "0")) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = crate::host::coarse_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + EVERY_MS || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() || WALKING.swap(true, Relaxed) {
+        return;
+    }
+    let walk = || {
+        let began = std::time::Instant::now();
+        let mut t = [0u64; 6];
+        let (mut from, mut probes, mut longest_us) = (0usize, 0usize, 0u64);
+        loop {
+            let held = std::time::Instant::now();
+            let all = textures();
+            let mut looked = 0;
+            for &at in all.range(from..).take(PART) {
+                looked += 1;
+                from = at + 1;
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc) {
+                    continue;
+                }
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((host, _)) = made.as_ref() else {
+                    continue;
+                };
+                if std::sync::Arc::strong_count(host) != 1 || crate::host::references(&host.texture) <= 1 {
+                    continue;
+                }
+                let bytes = host.tiled.as_ref().map_or(host.bytes, |tiled| tiled.given_bytes());
+                t[0] += 1;
+                t[1] += bytes;
+                if crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60) {
+                    t[2] += 1;
+                    t[3] += bytes;
+                    if probes < PROBES {
+                        probes += 1;
+                        if !crate::texture::committed(r.data().cast_const(), 1) {
+                            t[4] += 1;
+                            t[5] += bytes;
+                        }
+                    }
+                }
+            }
+            drop(all);
+            longest_us = longest_us.max(held.elapsed().as_micros() as u64);
+            if looked < PART {
+                break;
+            }
+        }
+        let s = crate::shadow::slot_census();
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "slot census (BLACKBEBE_SLOT_CENSUS=0: none): host copies of textures the title fills held only by descriptor slots: \
+             {} ({} MB), {} of them idle 30 s ({} MB), of those {} asked with their title memory not mapped ({} MB, {probes} asked); \
+             card copies of title memory: buffers {} MB, windows on the card {} MB (tiles given, committed, by address), windows \
+             the CPU maps {} MB; windows outside buffers alive {} ({} MB of the card), held only by slots {} ({} MB), {} of them \
+             idle 30 s ({} MB); title buffers with a copy inside a window's span {} MB (an upper bound of bytes copied twice); \
+             buffer copies on the card {} ({} MB); the census took {:.1} ms, the texture table's lock held {:.2} ms at most",
+            t[0],
+            mb(t[1]),
+            t[2],
+            mb(t[3]),
+            t[4],
+            mb(t[5]),
+            mb(s[0]),
+            mb(s[1]),
+            mb(s[2]),
+            s[3],
+            mb(s[4]),
+            s[5],
+            mb(s[6]),
+            s[7],
+            mb(s[8]),
+            mb(s[9]),
+            s[10],
+            mb(s[11]),
+            began.elapsed().as_secs_f64() * 1e3,
+            longest_us as f64 / 1e3,
+        );
+        WALKING.store(false, Relaxed);
+    };
+    if std::thread::Builder::new().name("slot census".into()).spawn(walk).is_err() {
+        WALKING.store(false, Relaxed);
     }
 }
 

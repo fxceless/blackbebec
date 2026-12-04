@@ -3460,10 +3460,14 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    let writes_title = |l: &&HostList| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)));
+    if next.iter().any(writes_title) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if join_ahead_steps() && ahead.iter().any(writes_title) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -3473,6 +3477,11 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     blocked_by(&joined, next, false).is_none()
+}
+
+fn join_ahead_steps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_JOIN_AHEAD_STEPS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.

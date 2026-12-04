@@ -349,13 +349,17 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let v: Vec<f64> = crate::descriptor::host::LIST_VIEW_STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (BLACKBEBE_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (BLACKBEBE_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; views of tables kept over the frame's recordings (BLACKBEBE_LIST_VIEWS_FRAME): {:.0} used again, {:.0} made again, {:.0} made new",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        v[0],
+        v[1],
+        v[2]
     );
 }
 

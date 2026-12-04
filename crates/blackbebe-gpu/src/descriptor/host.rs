@@ -188,6 +188,8 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    given: std::sync::Condvar,
+    released: std::sync::atomic::AtomicU64,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`blackbebe_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -2068,6 +2070,8 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            given: std::sync::Condvar::new(),
+            released: std::sync::atomic::AtomicU64::new(0),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -3440,6 +3444,42 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }
+        self.released.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
+        self.given.notify_all();
+    }
+
+    pub(crate) fn dynamic_wait(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = table_wait();
+        loop {
+            let seen = self.released.load(Relaxed);
+            if let Some(first) = self.dynamic(n) {
+                return Some(first);
+            }
+            if self.sampler || n == 0 || n > self.dynamic {
+                return None;
+            }
+            let left = TABLE_WAITS.left(crate::frame::current(), budget);
+            if left.is_zero() {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let gave = if self.released.load(Relaxed) != seen {
+                true
+            } else {
+                let (_guard, timeout) = self
+                    .given
+                    .wait_timeout_while(guard, left, |_| self.released.load(Relaxed) == seen)
+                    .unwrap_or_else(|e| e.into_inner());
+                !timeout.timed_out()
+            };
+            TABLE_WAITS.spend(crate::frame::current(), started.elapsed());
+            if !gave {
+                return None;
+            }
+        }
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -3470,20 +3510,61 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            let across = list_views_frame();
+            if across {
+                let frame = crate::frame::current();
+                if views.frame != frame {
+                    views.frame = frame;
+                    views.clear();
+                }
                 views.recording = recording;
-                views.made.clear();
+            } else if views.recording != recording {
+                views.recording = recording;
+                views.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            if let Some(made) = views.made.get(&words)
+                && made.seen != recording
+            {
+                let now = view_check(&made.view);
+                let action = listed_action(made.check, now);
+                let at = made.at;
+                let view = made.view.clone();
+                if action == ListedAction::Reuse {
+                    LIST_VIEW_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    LIST_VIEW_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                        views.made.remove(&words);
+                        return None;
+                    };
+                    let made = views.made.get_mut(&words)?;
+                    made.kept = kept;
+                    made.check = now;
+                }
+                let made = views.made.get_mut(&words)?;
+                made.seen = recording;
+                made.listed.ready = (0, 0, false);
+                made.listed.tabled = None;
+            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if matches!(view, View::Constant(..)) {
                     return None;
                 }
+                if views.next >= ListViews::slots() {
+                    if !(across && views.made.values().any(|m| m.seen != recording)) {
+                        return None;
+                    }
+                    views.clear();
+                }
+                let at = views.next;
+                let check = if across { view_check(&view) } else { None };
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                views.next += 2;
+                LIST_VIEW_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3491,7 +3572,7 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, check, seen: recording });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -6784,6 +6865,70 @@ mod tests {
     }
 
     #[test]
+    fn listed_views_are_used_again_only_when_unchanged() {
+        let a = ViewCheck { texture: 0x1000, twin: 0, plane: 0, base: 0, first_shown: u32::MAX };
+        assert_eq!(listed_action(Some(a), Some(a)), ListedAction::Reuse);
+        for b in [
+            ViewCheck { texture: 0x2000, ..a },
+            ViewCheck { twin: 0x3000, ..a },
+            ViewCheck { plane: 0x4000, ..a },
+            ViewCheck { base: 1, ..a },
+            ViewCheck { first_shown: 2, ..a },
+        ] {
+            assert_eq!(listed_action(Some(a), Some(b)), ListedAction::Remake, "{b:?}");
+        }
+        assert_eq!(listed_action(None, Some(a)), ListedAction::Remake);
+        assert_eq!(listed_action(Some(a), None), ListedAction::Remake);
+        assert_eq!(listed_action(None, None), ListedAction::Remake);
+    }
+
+    #[test]
+    fn only_texture_views_are_checked() {
+        assert_eq!(view_check(&View::Constant(0x1000, 256)), None);
+        assert_eq!(view_check(&View::Sampler([0; 13])), None);
+        assert_eq!(view_check(&View::Placed(false, [0; 14], [0; 16])), None);
+        assert_eq!(view_check(&View::Shader(0, None)), None);
+        assert_eq!(view_check(&View::Unordered(0, 0, None)), None);
+    }
+
+    #[test]
+    fn table_wait_budget_is_per_frame() {
+        use std::time::Duration;
+        let b = WaitBudget::new();
+        let budget = Duration::from_millis(50);
+        assert_eq!(b.left(7, budget), budget);
+        b.spend(7, Duration::from_millis(30));
+        assert_eq!(b.left(7, budget), Duration::from_millis(20));
+        b.spend(7, Duration::from_millis(30));
+        assert!(b.left(7, budget).is_zero());
+        assert_eq!(b.left(8, budget), budget);
+        b.spend(8, Duration::from_millis(5));
+        assert_eq!(b.left(8, budget), Duration::from_millis(45));
+        assert_eq!(b.left(9, budget), budget);
+        assert!(b.left(10, Duration::ZERO).is_zero());
+    }
+
+    #[test]
+    fn dynamic_wait_takes_slots_given_back() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let heap = std::sync::Arc::new(heap);
+        let all = heap.dynamic(heap.dynamic).unwrap();
+        assert_eq!(heap.dynamic(8), None);
+        let giver = {
+            let heap = heap.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                heap.release(heap.id(), all, 8);
+            })
+        };
+        assert_eq!(heap.dynamic_wait(8), Some(all));
+        giver.join().unwrap();
+        assert_eq!(heap.dynamic_wait(8), None);
+    }
+
+    #[test]
     fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
         let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
             return; // no host GPU
@@ -6915,6 +7060,67 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    check: Option<ViewCheck>,
+    seen: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ViewCheck {
+    texture: usize,
+    twin: usize,
+    plane: usize,
+    base: u32,
+    first_shown: u32,
+}
+
+fn view_check(view: &View) -> Option<ViewCheck> {
+    use windows::core::Interface;
+    match view {
+        View::Shader(resource, _) => {
+            let resource = *resource as crate::object::This;
+            let copy = crate::resource::host_copy(resource)?;
+            Some(ViewCheck {
+                texture: copy.texture.as_raw() as usize,
+                twin: 0,
+                plane: 0,
+                base: copy.base,
+                first_shown: crate::resource::first_shown(resource).unwrap_or(u32::MAX),
+            })
+        }
+        View::Unordered(resource, _, _) => {
+            let resource = *resource as crate::object::This;
+            let texture = crate::resource::host_resource(resource)?;
+            let raw = |r: Option<&ID3D12Resource>| r.map_or(0, |r| r.as_raw() as usize);
+            Some(ViewCheck {
+                texture: texture.as_raw() as usize,
+                twin: raw(crate::resource::twin_resource(resource)),
+                plane: raw(crate::resource::twin_plane_resource(resource)),
+                base: 0,
+                first_shown: u32::MAX,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListedAction {
+    Reuse,
+    Remake,
+}
+
+fn listed_action(then: Option<ViewCheck>, now: Option<ViewCheck>) -> ListedAction {
+    match (then, now) {
+        (Some(a), Some(b)) if a == b => ListedAction::Reuse,
+        _ => ListedAction::Remake,
+    }
+}
+
+pub(crate) static LIST_VIEW_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn list_views_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_LIST_VIEWS_FRAME").is_none_or(|v| v != "0"))
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6929,6 +7135,8 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    frame: u64,
+    next: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6937,6 +7145,16 @@ struct ListViews {
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+    const FRAME_SLOTS: u32 = 32768;
+
+    fn slots() -> u32 {
+        if list_views_frame() { Self::FRAME_SLOTS } else { Self::SLOTS }
+    }
+
+    fn clear(&mut self) {
+        self.made.clear();
+        self.next = 0;
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -6946,18 +7164,18 @@ impl ListViews {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: Self::SLOTS,
+                    NumDescriptors: Self::slots(),
                     ..Default::default()
                 })
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, frame: u64::MAX, next: 0, heap, step, start, made: Default::default() })
         }
     }
 
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
+        debug_assert!(i < Self::slots() && !windows::core::Interface::as_raw(&self.heap).is_null());
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
@@ -6985,6 +7203,39 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
         }
     });
 }
+
+pub(crate) fn table_wait() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("BLACKBEBE_TABLE_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50)
+    }))
+}
+
+pub(crate) struct WaitBudget(Mutex<(u64, std::time::Duration)>);
+
+impl WaitBudget {
+    pub(crate) const fn new() -> Self {
+        WaitBudget(Mutex::new((u64::MAX, std::time::Duration::ZERO)))
+    }
+
+    pub(crate) fn left(&self, frame: u64, budget: std::time::Duration) -> std::time::Duration {
+        let spent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame { budget.saturating_sub(spent.1) } else { budget }
+    }
+
+    pub(crate) fn spend(&self, frame: u64, waited: std::time::Duration) {
+        let mut spent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, std::time::Duration::ZERO);
+        }
+        spent.1 += waited;
+        TABLE_WAITED_US.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static TABLE_WAITS: WaitBudget = WaitBudget::new();
+
+pub(crate) static TABLE_WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a list makes a view its tables hold once (`BLACKBEBE_LIST_VIEWS=0`:
 /// for every table).

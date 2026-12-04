@@ -354,6 +354,8 @@ struct Pool {
     ranges: Ranges,
     idle: Option<u64>,
     temp: bool,
+    class: u8,
+    bytes: u64,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -418,6 +420,39 @@ fn pool_chunk() -> u64 {
     })
 }
 
+fn classes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_POOL_CLASSES").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+const SMALL_MAX: u64 = 256 << 10;
+const SMALL_CHUNK: u64 = 4 << 20;
+const CLASS_SMALL: u8 = 1;
+const CLASS_DYNAMIC: u8 = 2;
+
+fn pool_class(on: bool, size: u64, dynamic: bool) -> u8 {
+    if !on {
+        return 0;
+    }
+    (if size <= SMALL_MAX { CLASS_SMALL } else { 0 }) | if dynamic { CLASS_DYNAMIC } else { 0 }
+}
+
+fn class_chunk(class: u8, chunk: u64) -> u64 {
+    if class & CLASS_SMALL != 0 { SMALL_CHUNK.min(chunk) } else { chunk }
+}
+
+fn place_in<'a>(pools: impl Iterator<Item = (usize, &'a mut Ranges, bool, u8)>, size: u64, temp: bool, class: u8) -> Option<(usize, u64)> {
+    let mut order: Vec<(u64, usize, &'a mut Ranges)> = pools
+        .filter(|p| p.2 == temp && p.3 == class)
+        .filter_map(|(k, r, _, _)| {
+            let free = r.free_bytes();
+            (free >= size).then_some((free, k, r))
+        })
+        .collect();
+    order.sort_unstable_by_key(|o| (o.0, o.1));
+    order.into_iter().find_map(|(_, k, r)| r.alloc(size).map(|off| (k, off)))
+}
+
 fn compact_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_COMPACT").is_ok_and(|v| v.trim() == "1"))
@@ -441,6 +476,35 @@ fn top_fast_trace() -> bool {
 fn opaque_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_NATIVE_OPAQUE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+fn build_group_cap() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("BLACKBEBE_RT_BUILD_GROUP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(32 << 20, |mb| if mb == 0 { 0 } else { mb.clamp(4, 4096) << 20 })
+    })
+}
+
+fn group_jobs(sizes: &[(u64, u64)], cap: u64) -> (Vec<(usize, u64, u64)>, u64, u64) {
+    let mut at = Vec::with_capacity(sizes.len());
+    let (mut group, mut v, mut s) = (0usize, 0u64, 0u64);
+    let (mut max_v, mut max_s) = (0u64, 0u64);
+    for &(jv, js) in sizes {
+        if cap != 0 && (v > 0 || s > 0) && (v + jv > cap || s + js > cap) {
+            group += 1;
+            v = 0;
+            s = 0;
+        }
+        at.push((group, v, s));
+        v += jv;
+        s += js;
+        max_v = max_v.max(v);
+        max_s = max_s.max(s);
+    }
+    (at, max_v, max_s)
 }
 
 fn rt_grace() -> u64 {
@@ -615,22 +679,21 @@ impl Native {
             }
         }
         self.retired_ranges = kept;
-        let chunk = pool_chunk();
         let pool_idle = rt_pool_idle();
         let mut perm_live = self.pools.iter().filter(|p| p.as_ref().is_some_and(|p| !p.temp)).count();
         let now = self.now;
         for (idx, slot) in self.pools.iter_mut().enumerate() {
             let Some(p) = slot.as_mut() else { continue };
-            let empty = p.ranges.free_bytes() == chunk && !self.retired_ranges.iter().any(|r| r.2 == idx);
+            let empty = p.ranges.free_bytes() == p.bytes && !self.retired_ranges.iter().any(|r| r.2 == idx);
             if empty {
                 let since = *p.idle.get_or_insert(now);
                 let wait = if p.temp { 16 } else { pool_idle };
                 let may_free = p.temp || perm_live > 1;
                 if may_free && now >= since + wait {
-                    let is_temp = p.temp;
+                    let (is_temp, bytes) = (p.temp, p.bytes);
                     let old = slot.take().expect("just checked").buf;
                     crate::host::retire_resource(old);
-                    self.stats.pool_bytes = self.stats.pool_bytes.saturating_sub(chunk);
+                    self.stats.pool_bytes = self.stats.pool_bytes.saturating_sub(bytes);
                     self.stats.pools_freed += 1;
                     if !is_temp {
                         perm_live -= 1;
@@ -736,6 +799,70 @@ impl Native {
         }
     }
 
+    pub fn memory_parts(&self) -> String {
+        let width = |r: &ID3D12Resource| {
+            unsafe { r.GetDesc() }.Width
+        };
+        let (mut pooled, mut own, mut own_n) = (0u64, 0u64, 0u64);
+        let mut per = [(0u64, 0u64, 0u64, 0u64); 4];
+        for p in self.pools.iter().flatten() {
+            let c = &mut per[usize::from(p.class & 3)];
+            c.0 += 1;
+            c.1 += p.bytes;
+            c.3 += p.ranges.free_bytes();
+        }
+        for b in self.bottoms.values() {
+            if let Some((k, _)) = b.slot
+                && let Some(Some(p)) = self.pools.get(k)
+            {
+                per[usize::from(p.class & 3)].2 += b.size;
+            }
+            match b.slot {
+                Some(_) => pooled += b.size,
+                None => {
+                    own += b.size;
+                    own_n += 1;
+                }
+            }
+        }
+        let waiting_ranges: u64 = self.retired_ranges.iter().map(|r| r.4).sum();
+        let live_pools: Vec<&Pool> = self.pools.iter().flatten().collect();
+        let in_pools = live_pools.iter().map(|p| p.bytes).sum::<u64>();
+        let holes = live_pools.iter().map(|p| p.ranges.free_bytes()).sum::<u64>();
+        let quarter = live_pools.iter().filter(|p| p.bytes - p.ranges.free_bytes() < p.bytes / 4).count();
+        const NAMES: [&str; 4] = ["large built once", "small built once", "large refitted", "small refitted"];
+        let classes: Vec<String> = per
+            .iter()
+            .zip(NAMES)
+            .filter(|(c, _)| c.0 > 0)
+            .map(|(c, name)| format!("{name} {} pools {} MB ({} MB live, {} MB holes)", c.0, c.1 >> 20, c.2 >> 20, c.3 >> 20))
+            .collect();
+        let tops: u64 = self.tops.values().map(|t| width(&t.resource) + width(&t.descs)).sum();
+        let waiting: u64 = self.retired.iter().map(|r| width(&r.2)).sum();
+        let size = |s: &Option<(ID3D12Resource, u64, u64)>| s.as_ref().map_or(0, |s| s.1);
+        format!(
+            "{} bottom levels: {} MB in {} pools ({} MB live, {} MB waiting for the card, {} MB holes; {} pools under a quarter full), {} MB in {} buffers of their own; {} top levels {} MB; {} MB of buffers waiting to be released; vertices {} MB, scratch {} MB, postbuild {} MB (BLACKBEBE_RT_BUILD_GROUP_MB={}); pool classes (BLACKBEBE_RT_POOL_CLASSES={}): {}",
+            self.bottoms.len(),
+            in_pools >> 20,
+            live_pools.len(),
+            pooled >> 20,
+            waiting_ranges >> 20,
+            holes >> 20,
+            quarter,
+            own >> 20,
+            own_n,
+            self.tops.len(),
+            tops >> 20,
+            waiting >> 20,
+            size(&self.vertices) >> 20,
+            size(&self.scratch) >> 20,
+            size(&self.postbuild) >> 20,
+            build_group_cap() >> 20,
+            u8::from(classes_on()),
+            classes.join(", ")
+        )
+    }
+
     /// For tests: the counts of [`Native::tick`] so far.
     pub fn now(&self) -> u64 {
         self.now
@@ -819,7 +946,7 @@ impl Native {
         }
     }
 
-    fn storage(&mut self, size: u64, temp: bool) -> Result<(ID3D12Resource, u64, Option<(usize, u64)>), String> {
+    fn storage(&mut self, size: u64, temp: bool, dynamic: bool) -> Result<(ID3D12Resource, u64, Option<(usize, u64)>), String> {
         self.stats.structure_bytes += size;
         if size > POOLED_MAX {
             let r = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, size.next_multiple_of(65536), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
@@ -827,35 +954,20 @@ impl Native {
             let va = unsafe { r.GetGPUVirtualAddress() };
             return Ok((r, va, None));
         }
-        let mut order: Vec<(u64, usize)> = self
-            .pools
-            .iter()
-            .enumerate()
-            .filter_map(|(k, p)| {
-                let p = p.as_ref()?;
-                if p.temp != temp {
-                    return None;
-                }
-                let free = p.ranges.free_bytes();
-                (free >= size).then_some((free, k))
-            })
-            .collect();
-        order.sort_unstable();
-        for (_, k) in order {
-            if let Some(p) = self.pools[k].as_mut()
-                && let Some(off) = p.ranges.alloc(size)
-            {
-                p.idle = None;
-                return Ok((p.buf.clone(), p.va + off, Some((k, off))));
-            }
+        let class = pool_class(classes_on(), size, dynamic);
+        let candidates = self.pools.iter_mut().enumerate().filter_map(|(k, p)| p.as_mut().map(|p| (k, &mut p.ranges, p.temp, p.class)));
+        if let Some((k, off)) = place_in(candidates, size, temp, class) {
+            let p = self.pools[k].as_mut().expect("just placed in it");
+            p.idle = None;
+            return Ok((p.buf.clone(), p.va + off, Some((k, off))));
         }
-        let chunk = pool_chunk();
+        let chunk = class_chunk(class, pool_chunk());
         let buf = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, chunk, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
         // SAFETY: our resource.
         let va = unsafe { buf.GetGPUVirtualAddress() };
         let mut ranges = Ranges::new(chunk);
         let off = ranges.alloc(size).ok_or("a pooled structure larger than a pool")?;
-        let pool = Pool { buf: buf.clone(), va, ranges, idle: None, temp };
+        let pool = Pool { buf: buf.clone(), va, ranges, idle: None, temp, class, bytes: chunk };
         let k = match self.pools.iter().position(Option::is_none) {
             Some(k) => {
                 self.pools[k] = Some(pool);
@@ -1003,6 +1115,7 @@ impl Native {
             opacity: BlasOpacity,
             updatable: bool,
             update: bool,
+            group: usize,
             vertices_at: u64,
             scratch_at: u64,
             dest: u64,
@@ -1064,7 +1177,7 @@ impl Native {
                 };
                 self.gone.remove(&va);
                 let use_temp_pool = do_compact && !updatable;
-                match self.storage(need_size, use_temp_pool) {
+                match self.storage(need_size, use_temp_pool, self.dynamic.contains(&va)) {
                     Ok((resource, pc, slot)) => {
                         let now = self.now;
                         self.bottoms.insert(va, Bottom { resource, va: pc, size: need_size, slot, leaves, opacity, updatable, compacted: false, compacting: false, id, made: now, named: now });
@@ -1078,9 +1191,25 @@ impl Native {
                 }
             };
             let scratch = align(if update { pre.UpdateScratchDataSizeInBytes } else { pre.ScratchDataSizeInBytes });
-            jobs.push(Job { va, leaves, opacity, updatable, update, vertices_at: vertex_bytes, scratch_at: scratch_bytes, dest, size });
+            jobs.push(Job { va, leaves, opacity, updatable, update, group: 0, vertices_at: vertex_bytes, scratch_at: scratch_bytes, dest, size });
             vertex_bytes += opacity.vertex_bytes(leaves);
             scratch_bytes += scratch;
+        }
+        if build_group_cap() != 0 {
+            let mut sizes: Vec<(u64, u64)> = Vec::with_capacity(jobs.len());
+            for (k, j) in jobs.iter().enumerate() {
+                let v_end = jobs.get(k + 1).map_or(vertex_bytes, |n| n.vertices_at);
+                let s_end = jobs.get(k + 1).map_or(scratch_bytes, |n| n.scratch_at);
+                sizes.push((v_end - j.vertices_at, s_end - j.scratch_at));
+            }
+            let (at, max_v, max_s) = group_jobs(&sizes, build_group_cap());
+            for (j, (g, v, s)) in jobs.iter_mut().zip(at) {
+                j.group = g;
+                j.vertices_at = v;
+                j.scratch_at = s;
+            }
+            vertex_bytes = max_v;
+            scratch_bytes = max_s;
         }
         let mut compact_copies: Vec<(u64, u64)> = Vec::new();
         if do_compact {
@@ -1100,7 +1229,7 @@ impl Native {
                 if !ok {
                     continue;
                 }
-                let Ok((new_res, new_va, new_slot)) = self.storage(new_size, false) else {
+                let Ok((new_res, new_va, new_slot)) = self.storage(new_size, false, false) else {
                     break;
                 };
                 let b = self.bottoms.get_mut(&va).expect("checked above");
@@ -1250,49 +1379,52 @@ impl Native {
             list.SetComputeRootDescriptorTable(2, at.copies);
             if let Some(vertices) = &vertices {
                 let vertices_va = vertices.GetGPUVirtualAddress();
-                list.SetPipelineState(&self.leaves);
-                list.SetComputeRootUnorderedAccessView(3, vertices_va);
-                // (The passes' other two views are not read by this one, but a root view must be set.)
-                list.SetComputeRootShaderResourceView(4, at.directory);
-                list.SetComputeRootUnorderedAccessView(5, self.table.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(6, self.marks.GetGPUVirtualAddress());
-                for j in &jobs {
-                    let c = consts(j.va, j.leaves, j.vertices_at, 0, 0, u32::from(j.opacity == BlasOpacity::Mixed));
-                    list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
-                    list.Dispatch(j.leaves.div_ceil(64), 1, 1);
-                }
-                list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                 let pb_va = postbuild.as_ref().map(|r| r.GetGPUVirtualAddress());
                 let mut compact_items: Vec<(u64, u64, u64)> = Vec::new();
-                for j in &jobs {
-                    let geoms = Self::geometries(j.leaves, vertices_va + j.vertices_at, j.opacity);
-                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                        DestAccelerationStructureData: j.dest,
-                        Inputs: Self::bottom_inputs(j.leaves, j.updatable, j.update, &geoms[..j.opacity.geom_count()]),
-                        SourceAccelerationStructureData: if j.update { j.dest } else { 0 },
-                        ScratchAccelerationStructureData: scratch_va + j.scratch_at,
-                    };
-                    if let Some(base) = pb_va
-                        && !j.updatable
-                        && !j.update
-                    {
-                        let idx = compact_items.len() as u64;
-                        let pb = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                            DestBuffer: base + 16 * idx,
-                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                        }];
-                        list.BuildRaytracingAccelerationStructure(&desc, Some(&pb));
-                        compact_items.push((j.va, j.dest, j.size));
-                    } else {
-                        list.BuildRaytracingAccelerationStructure(&desc, None);
+                let groups = jobs.last().map_or(0, |j| j.group + 1);
+                for g in 0..groups {
+                    let group: Vec<&Job> = jobs.iter().filter(|j| j.group == g).collect();
+                    list.SetPipelineState(&self.leaves);
+                    list.SetComputeRootUnorderedAccessView(3, vertices_va);
+                    list.SetComputeRootShaderResourceView(4, at.directory);
+                    list.SetComputeRootUnorderedAccessView(5, self.table.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(6, self.marks.GetGPUVirtualAddress());
+                    for j in &group {
+                        let c = consts(j.va, j.leaves, j.vertices_at, 0, 0, u32::from(j.opacity == BlasOpacity::Mixed));
+                        list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+                        list.Dispatch(j.leaves.div_ceil(64), 1, 1);
                     }
-                    if j.update {
-                        self.stats.refits += 1;
-                    } else {
-                        self.stats.bottoms += 1;
+                    list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    for j in &group {
+                        let geoms = Self::geometries(j.leaves, vertices_va + j.vertices_at, j.opacity);
+                        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                            DestAccelerationStructureData: j.dest,
+                            Inputs: Self::bottom_inputs(j.leaves, j.updatable, j.update, &geoms[..j.opacity.geom_count()]),
+                            SourceAccelerationStructureData: if j.update { j.dest } else { 0 },
+                            ScratchAccelerationStructureData: scratch_va + j.scratch_at,
+                        };
+                        if let Some(base) = pb_va
+                            && !j.updatable
+                            && !j.update
+                        {
+                            let idx = compact_items.len() as u64;
+                            let pb = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                                DestBuffer: base + 16 * idx,
+                                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                            }];
+                            list.BuildRaytracingAccelerationStructure(&desc, Some(&pb));
+                            compact_items.push((j.va, j.dest, j.size));
+                        } else {
+                            list.BuildRaytracingAccelerationStructure(&desc, None);
+                        }
+                        if j.update {
+                            self.stats.refits += 1;
+                        } else {
+                            self.stats.bottoms += 1;
+                        }
                     }
+                    list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 }
-                list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 if let Some(pb_buf) = &postbuild
                     && !compact_items.is_empty()
                 {
@@ -1645,6 +1777,7 @@ pub(crate) fn record_with_ready(
                 s.pool_bytes >> 20,
                 s.pools_freed
             );
+            tracing::info!("native ray tracing memory: {}", game.native.memory_parts());
         }
     }
     let first = ready.base + blackbebe_shader::emit::NATIVE_FIRST;
@@ -1691,5 +1824,151 @@ mod tests {
         let instances = fxc(PRELUDE, INSTANCES).expect("INSTANCES HLSL must compile");
         assert!(!leaves.is_empty());
         assert!(!instances.is_empty());
+    }
+    #[test]
+    fn group_jobs_off_is_one_group_with_running_offsets() {
+        let sizes = [(100, 10), (200, 20), (300, 30)];
+        let (at, v, s) = group_jobs(&sizes, 0);
+        assert_eq!(at, vec![(0, 0, 0), (0, 100, 10), (0, 300, 30)]);
+        assert_eq!((v, s), (600, 60));
+    }
+
+    #[test]
+    fn group_jobs_splits_at_the_cap_and_restarts_offsets() {
+        let sizes = [(40, 5), (40, 5), (40, 5), (10, 90), (5, 5)];
+        let (at, v, s) = group_jobs(&sizes, 100);
+        assert_eq!(at, vec![(0, 0, 0), (0, 40, 5), (1, 0, 0), (1, 40, 5), (1, 50, 95)]);
+        assert_eq!((v, s), (80, 100));
+        for &(g, va, sa) in &at {
+            let _ = g;
+            assert!(va <= 100 && sa <= 100);
+        }
+    }
+
+    #[test]
+    fn group_jobs_gives_an_oversized_job_its_own_group() {
+        let sizes = [(10, 10), (500, 1), (10, 10)];
+        let (at, v, s) = group_jobs(&sizes, 100);
+        assert_eq!(at, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
+        assert_eq!((v, s), (500, 10));
+        assert_eq!(group_jobs(&[], 100), (vec![], 0, 0));
+    }
+
+    struct Model {
+        on: bool,
+        pools: Vec<Option<(Ranges, u8, u64)>>,
+    }
+
+    impl Model {
+        fn alloc(&mut self, size: u64, dynamic: bool) -> (usize, u64) {
+            let class = pool_class(self.on, size, dynamic);
+            let it = self.pools.iter_mut().enumerate().filter_map(|(k, p)| p.as_mut().map(|p| (k, &mut p.0, false, p.1)));
+            if let Some(at) = place_in(it, size, false, class) {
+                return at;
+            }
+            let chunk = class_chunk(class, 16 << 20);
+            let mut r = Ranges::new(chunk);
+            let off = r.alloc(size).unwrap();
+            self.pools.push(Some((r, class, chunk)));
+            (self.pools.len() - 1, off)
+        }
+        fn free(&mut self, (k, off): (usize, u64), size: u64) {
+            self.pools[k].as_mut().unwrap().0.free(off, size);
+        }
+        fn held(&mut self) -> u64 {
+            for p in &mut self.pools {
+                if p.as_ref().is_some_and(|p| p.0.free_bytes() == p.2) {
+                    *p = None;
+                }
+            }
+            self.pools.iter().flatten().map(|p| p.2).sum()
+        }
+    }
+
+    fn pinned(on: bool) -> (u64, u64) {
+        let mut m = Model { on, pools: Vec::new() };
+        let (big, small) = (2u64 << 20, 64u64 << 10);
+        let mut bigs = Vec::new();
+        for _ in 0..200 {
+            bigs.push(m.alloc(big, false));
+            let _ = m.alloc(small, false);
+        }
+        let peak: u64 = m.pools.iter().flatten().map(|p| p.2).sum();
+        for at in bigs {
+            m.free(at, big);
+        }
+        (peak, m.held())
+    }
+
+    #[test]
+    fn pool_classes_leave_fewer_pinned_big_pools() {
+        let (peak_one, held_one) = pinned(false);
+        let (peak_cls, held_cls) = pinned(true);
+        println!("one class: peak {} MB, held {} MB; classes: peak {} MB, held {} MB", peak_one >> 20, held_one >> 20, peak_cls >> 20, held_cls >> 20);
+        assert_eq!(held_cls, 16 << 20, "classes: survivors in 4 MB pools only");
+        assert!(held_one >= 4 * held_cls, "one class pins {} MB, classes {} MB", held_one >> 20, held_cls >> 20);
+        assert!(peak_cls <= peak_one + (4 << 20), "peak {} vs {} MB", peak_cls >> 20, peak_one >> 20);
+    }
+
+    #[test]
+    fn pool_classes_off_is_one_class_of_full_chunks() {
+        for (size, dynamic) in [(256u64, false), (256 << 10, true), (4 << 20, false)] {
+            assert_eq!(pool_class(false, size, dynamic), 0);
+            assert_eq!(class_chunk(pool_class(false, size, dynamic), 16 << 20), 16 << 20);
+        }
+        assert_eq!(pool_class(true, 256 << 10, false), CLASS_SMALL);
+        assert_eq!(pool_class(true, (256 << 10) + 256, false), 0);
+        assert_eq!(pool_class(true, 4096, true), CLASS_SMALL | CLASS_DYNAMIC);
+        assert_eq!(class_chunk(CLASS_SMALL, 16 << 20), 4 << 20);
+    }
+
+    #[test]
+    fn dynamic_and_built_once_never_share_a_pool_and_places_stay_256_aligned() {
+        let mut m = Model { on: true, pools: Vec::new() };
+        let a = m.alloc(1 << 20, false);
+        let b = m.alloc(1 << 20, true);
+        assert_ne!(a.0, b.0);
+        let mut one = Model { on: false, pools: Vec::new() };
+        let c = one.alloc(1 << 20, false);
+        let d = one.alloc(1 << 20, true);
+        assert_eq!(c.0, d.0, "off: one class as before");
+        for size in [256u64, 512, 4096, 65536, 300 << 10] {
+            let (_, off) = m.alloc(align(size), false);
+            assert_eq!(off % 256, 0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn prebuild_ratios() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_err() {
+            println!("skipped: no device");
+            return;
+        }
+        let dev: ID3D12Device5 = dev.unwrap().cast().unwrap();
+        for opacity in [BlasOpacity::AllOpaque, BlasOpacity::Mixed] {
+            for leaves in [16u32, 256, 4096, 65536] {
+                let geoms = Native::geometries(leaves, 0, opacity);
+                let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&Native::bottom_inputs(leaves, true, false, &geoms[..opacity.geom_count()]), &mut pre) };
+                println!(
+                    "{opacity:?} leaves {leaves}: result {} scratch {} update scratch {} vertices {}",
+                    pre.ResultDataMaxSizeInBytes,
+                    pre.ScratchDataSizeInBytes,
+                    pre.UpdateScratchDataSizeInBytes,
+                    opacity.vertex_bytes(leaves)
+                );
+                let mut fixed = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&Native::bottom_inputs(leaves, false, false, &geoms[..opacity.geom_count()]), &mut fixed) };
+                println!("    without ALLOW_UPDATE: result {} scratch {}", fixed.ResultDataMaxSizeInBytes, fixed.ScratchDataSizeInBytes);
+            }
+        }
+        for room in [64u32, 1024, 16384] {
+            let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&top_inputs(room, 0), &mut pre) };
+            println!("top {room}: result {} scratch {}", pre.ResultDataMaxSizeInBytes, pre.ScratchDataSizeInBytes);
+        }
     }
 }

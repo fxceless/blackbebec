@@ -2247,7 +2247,7 @@ impl State {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
-                    host.dynamic(1)
+                    host.dynamic_wait(1)
                 }) else {
                     return false;
                 };
@@ -2321,7 +2321,7 @@ impl State {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
-                    host.dynamic(1)
+                    host.dynamic_wait(1)
                 }) else {
                     return false;
                 };
@@ -4568,7 +4568,7 @@ impl State {
             }
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
-                host.dynamic(n)
+                host.dynamic_wait(n)
             }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
