@@ -87,6 +87,13 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+pub(crate) fn release_reserved(at: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    if at != 0 {
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {

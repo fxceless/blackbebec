@@ -80,6 +80,124 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blackbebe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blackbebe-core",
+ "blackbebe-formats",
+ "blackbebe-game",
+ "blackbebe-hle",
+ "blackbebe-loader",
+ "blackbebe-pe",
+ "blackbebe-shader",
+ "blake3",
+ "clap",
+ "memchr",
+ "walkdir",
+]
+
+[[package]]
+name = "blackbebe-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "blackbebe-formats"
+version = "0.1.0"
+
+[[package]]
+name = "blackbebe-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "zlib-rs",
+]
+
+[[package]]
+name = "blackbebe-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blackbebe-formats",
+ "blackbebe-pipeline",
+ "blackbebe-shader",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "blackbebe-hle"
+version = "0.1.0"
+dependencies = [
+ "blackbebe-formats",
+ "blackbebe-gpu",
+ "blackbebe-loader",
+ "blackbebe-pe",
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "blackbebe-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blackbebe-core",
+ "blackbebe-pe",
+ "blake3",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "blackbebe-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "blackbebe-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blackbebe-core",
+ "blake3",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "blackbebe-shader"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -627,124 +745,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "blackbebe"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "blackbebe-core",
- "blackbebe-formats",
- "blackbebe-game",
- "blackbebe-hle",
- "blackbebe-loader",
- "blackbebe-pe",
- "blackbebe-shader",
- "walkdir",
-]
-
-[[package]]
-name = "blackbebe-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "blackbebe-formats"
-version = "0.1.0"
-
-[[package]]
-name = "blackbebe-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "zlib-rs",
-]
-
-[[package]]
-name = "blackbebe-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "blackbebe-formats",
- "blackbebe-pipeline",
- "blackbebe-shader",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "blackbebe-hle"
-version = "0.1.0"
-dependencies = [
- "opus-pure",
- "tempfile",
- "tracing",
- "blackbebe-formats",
- "blackbebe-gpu",
- "blackbebe-loader",
- "blackbebe-pe",
- "windows",
- "windows-core",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "blackbebe-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "blackbebe-core",
- "blackbebe-pe",
- "windows-sys",
-]
-
-[[package]]
-name = "blackbebe-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "blackbebe-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "blackbebe-core",
-]
-
-[[package]]
-name = "blackbebe-shader"
-version = "0.1.0"
-dependencies = [
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
 
 [[package]]
 name = "walkdir"

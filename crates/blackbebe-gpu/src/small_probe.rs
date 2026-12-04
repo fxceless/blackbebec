@@ -6,7 +6,6 @@
 //! levels, placed at a 4 KiB multiple that is no 64 KiB one ... read by the
 //! card the moment its slot was made", whose cause was not proven.
 //!
-//! Microsoft's documentation of resource descriptions: "Textures with UNKNOWN layout
 //! without MSAA and without render-target nor depth-stencil flags may be
 //! created with 4KB Alignment"; "If the number of tiles is equal to or less
 //! than 16, then the application can create a 4KB aligned resource. So, a

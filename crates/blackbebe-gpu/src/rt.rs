@@ -25,7 +25,7 @@
 //! each stands for and records the passes and the builds on a list, at the
 //! place the caller says the title's own build has been recorded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -59,6 +59,23 @@ bool finite(uint3 v) { return all((v & 0x7f800000) != 0x7f800000); }
 
 /// A bottom level's triangle nodes as triangles.
 const LEAVES: &str = r#"
+float3 rcp_scale(uint cp) {
+    uint e = 0xFEFEFE - (cp & 0xFFFFFF);
+    return asfloat(uint3((e & 0xFF) << 23, ((e >> 8) & 0xFF) << 23, ((e >> 16) & 0xFF) << 23));
+}
+float cp_centre(float lo, float hi) { return (lo > 0.0f || hi < 0.0f) ? (lo + hi) * 0.5f : 0.0f; }
+float3 cp_translation(float3 lo, float3 hi) {
+    return float3(cp_centre(lo.x, hi.x), cp_centre(lo.y, hi.y), cp_centre(lo.z, hi.z));
+}
+float cp_cos(uint i) { return i == 0 ? 1.0f : (i == 1 ? 0.92387953f : (i == 2 ? 0.70710678f : (i == 3 ? 0.38268343f : 0.0f))); }
+float3x3 cp_rotation(uint q) {
+    uint rx = q & 3, ry = (q >> 2) & 3, rz = (q >> 4) & 3;
+    float cx = cp_cos(rx), sx = cp_cos(4 - rx), cy = cp_cos(ry), sy = cp_cos(4 - ry), cz = cp_cos(rz), sz = cp_cos(4 - rz);
+    float3x3 mx = float3x3(1.0f, 0.0f, 0.0f, 0.0f, cx, sx, 0.0f, -sx, cx);
+    float3x3 my = float3x3(cy, 0.0f, -sy, 0.0f, 1.0f, 0.0f, sy, 0.0f, cy);
+    float3x3 mz = float3x3(cz, sz, 0.0f, -sz, cz, 0.0f, 0.0f, 0.0f, 1.0f);
+    return mul(mz, mul(my, mx));
+}
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0), SRV(t1), UAV(u1), UAV(u2)"
 RWByteAddressBuffer vertices : register(u0);
 [RootSignature(RS)]
@@ -67,9 +84,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint n = id.x;
     if (n >= count) return;
     uint2 h = where(vaLo, vaHi, 0);
-    uint4 h0 = words(h, 0), h3 = words(h, 48);
-    // (flags, nodes, crc, elements) and (root, first, parents, compression)
-    bool bottom = (h0.x & 0xffff) == 6 && (h0.x & 0x80000000) != 0 && (h0.x & 0x01090000) == 0;
+    uint4 h0 = words(h, 0), h1 = words(h, 16), h2 = words(h, 32), h3 = words(h, 48);
+    bool offline = (h0.x & 0x00020000) != 0;
+    bool bottom = (h0.x & 0x80000000) != 0 && (h0.x & 0x01000000) == 0
+        && (offline || ((h0.x & 0xffff) == 6 && (h0.x & 0x00090000) == 0));
     uint3 v[4];
     uint4 d = uint4(0, 0xffffffff, 0, 0);
     if (bottom && n < h0.w) {
@@ -77,10 +95,27 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint4 a = words(w, 0), b = words(w, 16), c = words(w, 32);
         d = words(w, 48);
         v[0] = a.xyz; v[1] = uint3(a.w, b.x, b.y); v[2] = uint3(b.z, b.w, c.x); v[3] = uint3(c.y, c.z, c.w);
+        uint cp = h3.w;
+        if ((cp & 0xff000000) != 0) {
+            float3 rcp = (cp & 0x80000000) != 0 ? rcp_scale(cp) : float3(1, 1, 1);
+            float3 centre = (cp & 0x40000000) != 0
+                ? cp_translation(asfloat(h1.xyz), asfloat(uint3(h1.w, h2.x, h2.y))) : float3(0, 0, 0);
+            uint rot = (cp >> 24) & 0x3f;
+            float3x3 inv = transpose(cp_rotation(rot));
+            [unroll] for (uint k = 0; k < 4; k++) {
+                float3 o = asfloat(v[k]) * rcp + centre;
+                if (rot != 0) o = mul(inv, o);
+                v[k] = asuint(o);
+            }
+        }
     } else {
         v[0] = v[1] = v[2] = v[3] = uint3(0, 0, 0);
     }
+    uint3 nan3 = uint3(0x7fc00000, 0x7fc00000, 0x7fc00000);
+    bool split_opaque = (pad1 & 1) != 0;
+    bool is_opaque = (d.x & 1) != 0;
     uint o = outAt + 72 * n;
+    uint o1 = outAt + 72 * count + 72 * n;
     for (uint t = 0; t < 2; t++) {
         // The byte of the triangle: bits 1:0 the vertex barycentric I weighs, 3:2 the one J weighs.
         uint sel = d.w >> (8 * t);
@@ -91,8 +126,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint3 p0 = v[map[f % 3]], p1 = v[map[i % 3]], p2 = v[map[j % 3]];
         bool there = d.y != 0xffffffff && (t == 0 || (d.x & 0x80) != 0) && f < 3 && i < 3 && j < 3
             && finite(p0) && finite(p1) && finite(p2);
-        if (!there) { p0 = p1 = p2 = uint3(0x7fc00000, 0x7fc00000, 0x7fc00000); }
-        vertices.Store3(o, p0); vertices.Store3(o + 12, p1); vertices.Store3(o + 24, p2);
+        if (!there) { p0 = p1 = p2 = nan3; }
+        if (split_opaque) {
+            if (is_opaque) {
+                vertices.Store3(o, p0); vertices.Store3(o + 12, p1); vertices.Store3(o + 24, p2);
+                vertices.Store3(o1, nan3); vertices.Store3(o1 + 12, nan3); vertices.Store3(o1 + 24, nan3);
+            } else {
+                vertices.Store3(o, nan3); vertices.Store3(o + 12, nan3); vertices.Store3(o + 24, nan3);
+                vertices.Store3(o1, p0); vertices.Store3(o1 + 12, p1); vertices.Store3(o1 + 24, p2);
+            }
+            o1 += 36;
+        } else {
+            vertices.Store3(o, p0); vertices.Store3(o + 12, p1); vertices.Store3(o + 24, p2);
+        }
         o += 36;
     }
 }
@@ -169,7 +215,14 @@ void main(uint3 id : SV_DispatchThreadID) {
             uint4 q0 = asuint(float4(i0, t.x)), q1 = asuint(float4(i1, t.y)), q2 = asuint(float4(i2, t.z));
             if (finite(q0.xyz) && finite(q1.xyz) && finite(q2.xyz) && finite(uint3(q0.w, q1.w, q2.w))) {
                 r0 = q0; r1 = q1; r2 = q2;
-                last = uint4((first & 0xffffff) | 0xff000000, 0, pc.x, pc.y);
+                if ((pad1 & 1) != 0) {
+                    uint mask = meta.x & 0xff000000;
+                    uint iflags = meta.y & 0x0f000000;
+                    uint ccw_bit = (meta.y >> 2) & 0x800000;
+                    last = uint4((first & 0x7fffff) | ccw_bit | mask, iflags, pc.x, pc.y);
+                } else {
+                    last = uint4((first & 0xffffff) | 0xff000000, 0, pc.x, pc.y);
+                }
             }
         }
     }
@@ -218,6 +271,54 @@ pub enum Item {
     Copy { va: u64, from: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlasOpacity {
+    AllOpaque,
+    AllNonOpaque,
+    Mixed,
+}
+
+impl BlasOpacity {
+    fn geom_count(self) -> usize {
+        match self {
+            BlasOpacity::Mixed => 2,
+            BlasOpacity::AllOpaque | BlasOpacity::AllNonOpaque => 1,
+        }
+    }
+
+    fn vertex_bytes(self, leaves: u32) -> u64 {
+        match self {
+            BlasOpacity::Mixed => 144 * u64::from(leaves),
+            BlasOpacity::AllOpaque | BlasOpacity::AllNonOpaque => 72 * u64::from(leaves),
+        }
+    }
+}
+
+static OPACITY_HINTS: std::sync::Mutex<Option<HashMap<u64, BlasOpacity>>> = std::sync::Mutex::new(None);
+
+fn note_opacity(va: u64, opacity: BlasOpacity) {
+    let mut guard = OPACITY_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 131_072 {
+        map.clear();
+    }
+    map.insert(va, opacity);
+}
+
+pub(crate) fn note_opacity_flags(va: u64, has_opaque: bool, has_non_opaque: bool) {
+    let op = match (has_opaque, has_non_opaque) {
+        (true, false) => BlasOpacity::AllOpaque,
+        (false, true) => BlasOpacity::AllNonOpaque,
+        _ => BlasOpacity::Mixed,
+    };
+    note_opacity(va, op);
+}
+
+fn opacity_hint(va: u64) -> BlasOpacity {
+    let guard = OPACITY_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&va).copied()).unwrap_or(BlasOpacity::Mixed)
+}
+
 struct Bottom {
     resource: ID3D12Resource,
     va: u64,
@@ -225,7 +326,10 @@ struct Bottom {
     slot: Option<(usize, u64)>,
     /// Triangle nodes it has room for (two PC triangles each).
     leaves: u32,
+    opacity: BlasOpacity,
     updatable: bool,
+    compacted: bool,
+    compacting: bool,
     /// Its dword of the marks ([`MARKS`]; `u32::MAX`: none left).
     id: u32,
     /// When it was made, and when a top level was last seen to name it.
@@ -245,13 +349,11 @@ struct Top {
 }
 
 struct Pool {
-    /// (None: given back to the card; its place in the list is taken by the
-    /// next pool made.)
-    buf: Option<ID3D12Resource>,
+    buf: ID3D12Resource,
     va: u64,
     ranges: Ranges,
-    /// The last count at which something was in it.
-    busy: u64,
+    idle: Option<u64>,
+    temp: bool,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -266,11 +368,9 @@ pub struct Stats {
     /// those of them made again because one was named after all.
     pub given_up: u64,
     pub made_again: u64,
-    /// Pools with nothing in them for [`POOL_IDLE`] counts, given back to the card.
-    pub pools_released: u64,
-    /// The leaves pass's output and the builds' scratch memory, as large as
-    /// the largest call needed.
-    pub work_bytes: u64,
+    pub compacted: u64,
+    pub compacted_saved: u64,
+    pub pools_freed: u64,
 }
 
 /// What one [`Native::record`] did.
@@ -290,20 +390,89 @@ const MARK_BYTES: u64 = 4 * MARKS as u64 + 8 * MISSING as u64 + 256;
 /// Counts a bottom level given up is kept after it left the instances
 /// pass's table: every top level is built again within [`AGAIN`] counts, so
 /// none names it any more when it goes.
-const KEPT: u64 = 96;
+const KEPT_OLD: u64 = 96;
+const KEPT_TRIM: u64 = 48;
 /// Counts ([`Native::tick`]) a bottom level is kept without a top level
 /// naming it, counts between two looks at the marks, counts until a look's
 /// copy is read (the list that made it has run), and counts after which a
 /// top level the title did not build is built again from what is there
 /// (its instances are named again, and it names nothing given up).
-const GRACE: u64 = 300;
-const LOOK: u64 = 32;
+const GRACE_OLD: u64 = 300;
+const GRACE_TRIM: u64 = 120;
+const LOOK_OLD: u64 = 32;
+const LOOK_TRIM: u64 = 16;
 const LOOK_READ: u64 = 8;
-const AGAIN: u64 = 32;
+const AGAIN: u64 = 16;
+const POOL_IDLE_OLD: u64 = 120;
+const POOL_IDLE_TRIM: u64 = 24;
+const COMPACT_READ: u64 = 16;
 const POOLED_MAX: u64 = 4 << 20;
-const POOL_CHUNK: u64 = 32 << 20;
-/// Counts a pool stays although nothing is in it.
-const POOL_IDLE: u64 = 120;
+
+fn pool_chunk() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("BLACKBEBE_RT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(16 << 20, |mb| mb.clamp(8, 64) << 20)
+    })
+}
+
+fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_COMPACT").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_TRIM").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+fn shrink_scratch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_SHRINK_SCRATCH").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+fn top_fast_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_TOP_FAST_TRACE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+fn opaque_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_NATIVE_OPAQUE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
+fn rt_grace() -> u64 {
+    if trim_on() { GRACE_TRIM } else { GRACE_OLD }
+}
+fn rt_look() -> u64 {
+    if trim_on() { LOOK_TRIM } else { LOOK_OLD }
+}
+fn rt_kept() -> u64 {
+    if trim_on() { KEPT_TRIM } else { KEPT_OLD }
+}
+fn rt_pool_idle() -> u64 {
+    if trim_on() { POOL_IDLE_TRIM } else { POOL_IDLE_OLD }
+}
+
+struct CompactPending {
+    readback: ID3D12Resource,
+    items: Vec<(u64, u64, u64)>,
+    at: u64,
+    fence: u64,
+}
+
+struct Compacting {
+    va: u64,
+    orig_pc: u64,
+    new_res: ID3D12Resource,
+    new_va: u64,
+    new_size: u64,
+    new_slot: Option<(usize, u64)>,
+    at: u64,
+    fence: u64,
+}
 
 /// The PC structures for the title's. One for the device; behind the
 /// caller's lock.
@@ -316,19 +485,21 @@ pub struct Native {
     tops: HashMap<u64, Top>,
     /// The title address of the top level each table entry is for (0: free).
     entries: [u64; TOPS],
-    pools: Vec<Pool>,
+    pools: Vec<Option<Pool>>,
     /// The instances pass's table of bottom levels, remade when one is
     /// added or moves.
     lookup: Option<(ID3D12Resource, u32)>,
     lookup_dirty: bool,
     table: ID3D12Resource,
-    /// Scratch of the leaves pass and of the builds, grown as needed.
-    vertices: Option<(ID3D12Resource, u64)>,
-    scratch: Option<(ID3D12Resource, u64)>,
-    /// What lists already recorded may still use, with the count it was
-    /// retired at ([`Native::tick`]).
-    retired: Vec<(u64, ID3D12Resource)>,
-    retired_ranges: Vec<(u64, usize, u64, u64)>,
+    vertices: Option<(ID3D12Resource, u64, u64)>,
+    scratch: Option<(ID3D12Resource, u64, u64)>,
+    postbuild: Option<(ID3D12Resource, u64, u64)>,
+    dynamic: HashSet<u64>,
+    pending_compact: VecDeque<CompactPending>,
+    to_compact: VecDeque<(u64, u64, u64)>,
+    compacting: VecDeque<Compacting>,
+    retired: Vec<(u64, u64, ID3D12Resource)>,
+    retired_ranges: Vec<(u64, u64, usize, u64, u64)>,
     now: u64,
     /// See [`MARKS`]: the buffer the instances pass marks in, zeros to clear
     /// its second part with, the copy of it not read yet (with its count),
@@ -339,9 +510,8 @@ pub struct Native {
     looked: u64,
     free_ids: Vec<u32>,
     next_id: u32,
-    /// Bottom levels given up, with their triangle nodes; those of them a
     /// top level named since.
-    gone: HashMap<u64, u32>,
+    gone: HashMap<u64, (u32, BlasOpacity)>,
     wanted: Vec<u64>,
     pub stats: Stats,
 }
@@ -394,6 +564,11 @@ impl Native {
             table,
             vertices: None,
             scratch: None,
+            postbuild: None,
+            dynamic: HashSet::new(),
+            pending_compact: VecDeque::new(),
+            to_compact: VecDeque::new(),
+            compacting: VecDeque::new(),
             retired: Vec::new(),
             retired_ranges: Vec::new(),
             now: 0,
@@ -426,43 +601,64 @@ impl Native {
     }
 
     /// Once a frame (or a submission): what was retired `after` counts ago
-    /// is released.
     pub fn tick(&mut self, after: u64) {
         self.now += 1;
+        self.commit_compact();
         let due = self.now.saturating_sub(after);
-        self.retired.retain(|r| r.0 > due);
+        self.retired.retain(|r| r.0 > due || !crate::host::retired_past(r.1));
         let mut kept = Vec::new();
-        for (at, pool, off, len) in std::mem::take(&mut self.retired_ranges) {
-            if at > due {
-                kept.push((at, pool, off, len));
-            } else {
-                self.pools[pool].ranges.free(off, len);
+        for (at, fence, pool, off, len) in std::mem::take(&mut self.retired_ranges) {
+            if at > due || !crate::host::retired_past(fence) {
+                kept.push((at, fence, pool, off, len));
+            } else if let Some(Some(p)) = self.pools.get_mut(pool) {
+                p.ranges.free(off, len);
             }
         }
         self.retired_ranges = kept;
-        // A pool with nothing in it (and nothing of it waiting above) for a
-        // while goes back to the card; lists already recorded may still name
-        // addresses in it, so it is kept as long as anything retired is.
+        let chunk = pool_chunk();
+        let pool_idle = rt_pool_idle();
+        let mut perm_live = self.pools.iter().filter(|p| p.as_ref().is_some_and(|p| !p.temp)).count();
         let now = self.now;
-        for k in 0..self.pools.len() {
-            let p = &mut self.pools[k];
-            if p.buf.is_none() {
-                continue;
+        for (idx, slot) in self.pools.iter_mut().enumerate() {
+            let Some(p) = slot.as_mut() else { continue };
+            let empty = p.ranges.free_bytes() == chunk && !self.retired_ranges.iter().any(|r| r.2 == idx);
+            if empty {
+                let since = *p.idle.get_or_insert(now);
+                let wait = if p.temp { 16 } else { pool_idle };
+                let may_free = p.temp || perm_live > 1;
+                if may_free && now >= since + wait {
+                    let is_temp = p.temp;
+                    let old = slot.take().expect("just checked").buf;
+                    crate::host::retire_resource(old);
+                    self.stats.pool_bytes = self.stats.pool_bytes.saturating_sub(chunk);
+                    self.stats.pools_freed += 1;
+                    if !is_temp {
+                        perm_live -= 1;
+                    }
+                }
+            } else {
+                p.idle = None;
             }
-            if p.ranges.free_bytes() < POOL_CHUNK {
-                p.busy = now;
-            } else if now > p.busy + POOL_IDLE
-                && let Some(buf) = p.buf.take()
-            {
-                self.retired.push((now, buf));
-                self.stats.pool_bytes -= POOL_CHUNK;
-                self.stats.pools_released += 1;
+        }
+        if shrink_scratch_on() {
+            const SHRINK_MIN: u64 = 8 << 20;
+            const SHRINK_IDLE: u64 = 60;
+            let now = self.now;
+            let fence = crate::host::retire_stamp();
+            for slot in [&mut self.vertices, &mut self.scratch, &mut self.postbuild] {
+                if let Some((_, size, last_big)) = slot.as_ref()
+                    && *size > SHRINK_MIN
+                    && now >= *last_big + SHRINK_IDLE
+                    && let Some((old, _, _)) = slot.take()
+                {
+                    self.retired.push((now, fence, old));
+                }
             }
         }
     }
 
     fn retire(&mut self, r: ID3D12Resource) {
-        self.retired.push((self.now, r));
+        self.retired.push((self.now, crate::host::retire_stamp(), r));
     }
 
     fn new_id(&mut self) -> u32 {
@@ -498,7 +694,7 @@ impl Native {
         if words[(MARKS + 2 * MISSING) as usize] != at as u32 + 1 {
             // The list with the copy has not run yet (or never will): later,
             // and after a while another look.
-            if self.now < at + 4 * LOOK {
+            if self.now < at + 4 * rt_look() {
                 self.pending = Some((back, at));
             }
             return;
@@ -516,22 +712,24 @@ impl Native {
                 self.wanted.push(va);
             }
         }
-        // Not named up to this look, for GRACE counts: out of the table now
         // (a top level built from here on that names it says so, and it is
         // made again), and gone when every top level has been built again.
-        let dead: Vec<u64> = self.bottoms.iter().filter(|(_, b)| b.id != u32::MAX && b.named.max(b.made) + GRACE < at).map(|(va, _)| *va).collect();
+        let grace = rt_grace();
+        let kept = rt_kept();
+        let dead: Vec<u64> = self.bottoms.iter().filter(|(_, b)| b.id != u32::MAX && b.named.max(b.made) + grace < at).map(|(va, _)| *va).collect();
         for va in dead {
             let Some(b) = self.bottoms.remove(&va) else { continue };
             self.free_ids.push(b.id);
             if self.gone.len() > 1 << 20 {
                 self.gone.clear();
             }
-            self.gone.insert(va, b.leaves);
+            self.gone.insert(va, (b.leaves, b.opacity));
             self.stats.structure_bytes -= b.size;
-            let when = self.now + KEPT;
+            let when = self.now + kept;
+            let fence = crate::host::retire_stamp();
             match b.slot {
-                Some((pool, off)) => self.retired_ranges.push((when, pool, off, b.size)),
-                None => self.retired.push((when, b.resource)),
+                Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, b.size)),
+                None => self.retired.push((when, fence, b.resource)),
             }
             self.lookup_dirty = true;
             self.stats.given_up += 1;
@@ -543,7 +741,85 @@ impl Native {
         self.now
     }
 
-    fn storage(&mut self, size: u64) -> Result<(ID3D12Resource, u64, Option<(usize, u64)>), String> {
+    fn read_compact(&mut self) {
+        while let Some(front) = self.pending_compact.front() {
+            if self.now < front.at + COMPACT_READ || !crate::host::gpu_finished(front.fence) {
+                break;
+            }
+            let batch = self.pending_compact.pop_front().expect("checked front");
+            let mut p = std::ptr::null_mut();
+            let bytes = (batch.items.len() as u64 * 16).max(256) as usize;
+            let sizes: Vec<u64> = unsafe {
+                if batch.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes }), Some(&mut p)).is_err() {
+                    continue;
+                }
+                let base = p as *const u8;
+                let v = (0..batch.items.len())
+                    .map(|k| (base.add(16 * k) as *const u64).read_unaligned())
+                    .collect();
+                batch.readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                v
+            };
+            for ((va, orig_pc, orig_size), compacted) in batch.items.into_iter().zip(sizes) {
+                if compacted == 0 || compacted >= orig_size {
+                    continue;
+                }
+                let new_size = align(compacted);
+                if new_size >= orig_size || orig_size - new_size < 4096 {
+                    continue;
+                }
+                if self.dynamic.contains(&va) {
+                    continue;
+                }
+                if self.bottoms.get(&va).is_some_and(|b| b.va == orig_pc && !b.updatable && !b.compacted && !b.compacting) {
+                    self.to_compact.push_back((va, orig_pc, new_size));
+                }
+            }
+        }
+    }
+
+    fn commit_compact(&mut self) {
+        const COMPACT_COMMIT: u64 = 16;
+        while let Some(front) = self.compacting.front() {
+            if self.now < front.at + COMPACT_COMMIT || !crate::host::gpu_finished(front.fence) {
+                break;
+            }
+            let c = self.compacting.pop_front().expect("checked front");
+            let still_matches = self
+                .bottoms
+                .get(&c.va)
+                .is_some_and(|b| b.va == c.orig_pc && !b.updatable && !b.compacted);
+            if still_matches {
+                let b = self.bottoms.get_mut(&c.va).expect("checked above");
+                let old_res = std::mem::replace(&mut b.resource, c.new_res);
+                let old_size = std::mem::replace(&mut b.size, c.new_size);
+                let old_slot = std::mem::replace(&mut b.slot, c.new_slot);
+                b.va = c.new_va;
+                b.compacted = true;
+                b.compacting = false;
+                self.stats.structure_bytes = self.stats.structure_bytes.saturating_sub(old_size);
+                self.stats.compacted += 1;
+                self.stats.compacted_saved += old_size.saturating_sub(c.new_size);
+                let when = self.now + rt_kept();
+                let fence = crate::host::retire_stamp();
+                match old_slot {
+                    Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, old_size)),
+                    None => self.retired.push((when, fence, old_res)),
+                }
+                self.lookup_dirty = true;
+            } else {
+                self.stats.structure_bytes = self.stats.structure_bytes.saturating_sub(c.new_size);
+                let when = self.now;
+                let fence = crate::host::retire_stamp();
+                match c.new_slot {
+                    Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, c.new_size)),
+                    None => self.retired.push((when, fence, c.new_res)),
+                }
+            }
+        }
+    }
+
+    fn storage(&mut self, size: u64, temp: bool) -> Result<(ID3D12Resource, u64, Option<(usize, u64)>), String> {
         self.stats.structure_bytes += size;
         if size > POOLED_MAX {
             let r = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, size.next_multiple_of(65536), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
@@ -551,47 +827,72 @@ impl Native {
             let va = unsafe { r.GetGPUVirtualAddress() };
             return Ok((r, va, None));
         }
-        let now = self.now;
-        for (k, p) in self.pools.iter_mut().enumerate() {
-            let Some(buf) = &p.buf else { continue };
-            if let Some(off) = p.ranges.alloc(size) {
-                p.busy = now;
-                return Ok((buf.clone(), p.va + off, Some((k, off))));
+        let mut order: Vec<(u64, usize)> = self
+            .pools
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| {
+                let p = p.as_ref()?;
+                if p.temp != temp {
+                    return None;
+                }
+                let free = p.ranges.free_bytes();
+                (free >= size).then_some((free, k))
+            })
+            .collect();
+        order.sort_unstable();
+        for (_, k) in order {
+            if let Some(p) = self.pools[k].as_mut()
+                && let Some(off) = p.ranges.alloc(size)
+            {
+                p.idle = None;
+                return Ok((p.buf.clone(), p.va + off, Some((k, off))));
             }
         }
-        let buf = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, POOL_CHUNK, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+        let chunk = pool_chunk();
+        let buf = committed(&self.device, D3D12_HEAP_TYPE_DEFAULT, chunk, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
         // SAFETY: our resource.
         let va = unsafe { buf.GetGPUVirtualAddress() };
-        let mut ranges = Ranges::new(POOL_CHUNK);
+        let mut ranges = Ranges::new(chunk);
         let off = ranges.alloc(size).ok_or("a pooled structure larger than a pool")?;
-        let pool = Pool { buf: Some(buf.clone()), va, ranges, busy: now };
-        self.stats.pool_bytes += POOL_CHUNK;
-        // (The place of a pool given back, if there is one: nothing names it any more.)
-        let k = match self.pools.iter().position(|p| p.buf.is_none()) {
+        let pool = Pool { buf: buf.clone(), va, ranges, idle: None, temp };
+        let k = match self.pools.iter().position(Option::is_none) {
             Some(k) => {
-                self.pools[k] = pool;
+                self.pools[k] = Some(pool);
                 k
             }
             None => {
-                self.pools.push(pool);
+                self.pools.push(Some(pool));
                 self.pools.len() - 1
             }
         };
+        self.stats.pool_bytes += chunk;
         Ok((buf, va + off, Some((k, off))))
     }
 
-    fn drop_bottom(&mut self, b: Bottom) {
-        self.stats.structure_bytes -= b.size;
+    fn drop_bottom_at(&mut self, b: Bottom, when: u64) {
+        self.stats.structure_bytes = self.stats.structure_bytes.saturating_sub(b.size);
+        let fence = crate::host::retire_stamp();
         match b.slot {
-            Some((pool, off)) => self.retired_ranges.push((self.now, pool, off, b.size)),
-            None => self.retire(b.resource),
+            Some((pool, off)) => self.retired_ranges.push((when, fence, pool, off, b.size)),
+            None => self.retired.push((when, fence, b.resource)),
         }
         self.lookup_dirty = true;
     }
 
-    fn bottom_inputs(leaves: u32, updatable: bool, update: bool, geometry: &D3D12_RAYTRACING_GEOMETRY_DESC) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-        let mut flags = if updatable {
+    fn drop_bottom(&mut self, b: Bottom) {
+        self.drop_bottom_at(b, self.now + rt_kept());
+    }
+
+    fn bottom_inputs(leaves: u32, updatable: bool, update: bool, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        static FAST_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fast_build = *FAST_BUILD.get_or_init(|| std::env::var("BLACKBEBE_RT_BOTTOM_FAST_BUILD").is_ok_and(|v| v.trim() == "1"));
+        let mut flags = if updatable && fast_build {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0
+        } else if updatable {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
+        } else if compact_on() {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
         };
@@ -602,16 +903,16 @@ impl Native {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
-            NumDescs: 1,
+            NumDescs: geometries.len() as u32,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometry },
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() },
         }
     }
 
-    fn geometry(leaves: u32, vertices: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    fn geometry(leaves: u32, vertices: u64, flags: D3D12_RAYTRACING_GEOMETRY_FLAGS) -> D3D12_RAYTRACING_GEOMETRY_DESC {
         D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Flags: flags,
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     Transform3x4: 0,
@@ -626,16 +927,39 @@ impl Native {
         }
     }
 
-    fn grown(have: &mut Option<(ID3D12Resource, u64)>, need: u64, device: &ID3D12Device5, retired: &mut Vec<(u64, ID3D12Resource)>, now: u64) -> Result<ID3D12Resource, String> {
-        if let Some((r, size)) = have
+    fn geometries(leaves: u32, vertices: u64, opacity: BlasOpacity) -> [D3D12_RAYTRACING_GEOMETRY_DESC; 2] {
+        match opacity {
+            BlasOpacity::AllOpaque => {
+                let g = Self::geometry(leaves, vertices, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE);
+                [g, g]
+            }
+            BlasOpacity::AllNonOpaque => {
+                let g = Self::geometry(leaves, vertices, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE);
+                [g, g]
+            }
+            BlasOpacity::Mixed => {
+                let v1 = if vertices == 0 { 0 } else { vertices + 72 * u64::from(leaves) };
+                [
+                    Self::geometry(leaves, vertices, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE),
+                    Self::geometry(leaves, v1, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),
+                ]
+            }
+        }
+    }
+
+    fn grown(have: &mut Option<(ID3D12Resource, u64, u64)>, need: u64, device: &ID3D12Device5, retired: &mut Vec<(u64, u64, ID3D12Resource)>, now: u64) -> Result<ID3D12Resource, String> {
+        if let Some((r, size, last_big)) = have
             && *size >= need
         {
+            if need * 4 >= *size {
+                *last_big = now;
+            }
             return Ok(r.clone());
         }
         let size = need.max(1 << 20).next_multiple_of(1 << 20);
         let r = committed(device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
-        if let Some((old, _)) = have.replace((r.clone(), size)) {
-            retired.push((now, old));
+        if let Some((old, _, _)) = have.replace((r.clone(), size, now)) {
+            retired.push((now, crate::host::retire_stamp(), old));
         }
         Ok(r)
     }
@@ -647,6 +971,8 @@ impl Native {
     pub fn record(&mut self, list: &ID3D12GraphicsCommandList4, at: &Bound, items: &[Item]) -> Outcome {
         let mut out = Outcome::default();
         self.read_marks();
+        self.read_compact();
+        self.commit_compact();
         // The title's own top levels of this call (the others below are ours).
         let asked: Vec<u64> = items.iter().filter_map(|i| if let Item::Top { va, .. } = i { Some(*va) } else { None }).collect();
         // Before the title's: bottom levels given up that a top level named
@@ -656,8 +982,9 @@ impl Native {
         let again = self.wanted.len().min(64);
         for va in self.wanted.drain(..again).collect::<Vec<_>>() {
             if !self.bottoms.contains_key(&va)
-                && let Some(leaves) = self.gone.remove(&va)
+                && let Some((leaves, opacity)) = self.gone.remove(&va)
             {
+                note_opacity(va, opacity);
                 all.push(Item::Bottom { va, triangles: leaves, update: false });
                 self.stats.made_again += 1;
             }
@@ -673,18 +1000,26 @@ impl Native {
         struct Job {
             va: u64,
             leaves: u32,
+            opacity: BlasOpacity,
+            updatable: bool,
             update: bool,
             vertices_at: u64,
             scratch_at: u64,
             dest: u64,
+            size: u64,
         }
         let mut jobs: Vec<Job> = Vec::new();
         let (mut vertex_bytes, mut scratch_bytes) = (0u64, 0u64);
+        let do_compact = compact_on();
+        let split_opaque = opaque_on();
         for item in items {
-            let (va, leaves, mut update) = match *item {
-                Item::Bottom { va, triangles, update } => (va, triangles, update),
+            let (va, leaves, mut update, opacity) = match *item {
+                Item::Bottom { va, triangles, update } => {
+                    let op = if split_opaque { opacity_hint(va) } else { BlasOpacity::AllNonOpaque };
+                    (va, triangles, update, op)
+                }
                 Item::Copy { va, from } => match self.bottoms.get(&from) {
-                    Some(b) => (va, b.leaves, false),
+                    Some(b) => (va, b.leaves, false, b.opacity),
                     None => {
                         out.refused.push(format!("copy to {va:#x}: no structure for its source {from:#x}"));
                         continue;
@@ -701,24 +1036,23 @@ impl Native {
                 jobs.retain(|j| j.va != va);
                 update = false;
             }
-            // A refit needs the structure it refits, made for as many nodes.
-            let have = self.bottoms.get(&va).map(|b| (b.leaves, b.updatable));
-            update &= have == Some((leaves, true));
-            let geometry = Self::geometry(leaves, 0);
+            let have = self.bottoms.get(&va).map(|b| (b.leaves, b.updatable, b.compacted, b.size, b.opacity));
+            if update || have.is_some() {
+                self.dynamic.insert(va);
+            }
+            let updatable = !do_compact || self.dynamic.contains(&va);
+            update &= have.is_some_and(|h| h.0 == leaves && h.1 && h.4 == opacity);
+            let geoms = Self::geometries(leaves, 0, opacity);
             let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-            // SAFETY: a size query; the description lives through the call.
-            unsafe { self.device.GetRaytracingAccelerationStructurePrebuildInfo(&Self::bottom_inputs(leaves, true, false, &geometry), &mut pre) };
-            // (Every bottom level is made so that it can be refitted: the
-            // title refits what it built without saying so beforehand.)
-            // One made for as many nodes is built again where it is (the
-            // title builds what moves anew every frame; the card runs lists
-            // in order, so what read the old one has read it).
-            let dest = if update || have.is_some_and(|h| h.0 == leaves) {
+            unsafe { self.device.GetRaytracingAccelerationStructurePrebuildInfo(&Self::bottom_inputs(leaves, updatable, false, &geoms[..opacity.geom_count()]), &mut pre) };
+            let need_size = align(pre.ResultDataMaxSizeInBytes);
+            let reuse_in_place = update || have.is_some_and(|h| h.0 == leaves && h.1 == updatable && !h.2 && h.3 >= need_size && h.4 == opacity);
+            let (dest, size) = if reuse_in_place {
                 let now = self.now;
                 let b = self.bottoms.get_mut(&va).expect("it is there");
                 // (Built again: as good as named.)
                 b.named = now;
-                b.va
+                (b.va, b.size)
             } else {
                 let id = match self.bottoms.remove(&va) {
                     Some(old) => {
@@ -729,13 +1063,13 @@ impl Native {
                     None => self.new_id(),
                 };
                 self.gone.remove(&va);
-                let size = align(pre.ResultDataMaxSizeInBytes);
-                match self.storage(size) {
+                let use_temp_pool = do_compact && !updatable;
+                match self.storage(need_size, use_temp_pool) {
                     Ok((resource, pc, slot)) => {
                         let now = self.now;
-                        self.bottoms.insert(va, Bottom { resource, va: pc, size, slot, leaves, updatable: true, id, made: now, named: now });
+                        self.bottoms.insert(va, Bottom { resource, va: pc, size: need_size, slot, leaves, opacity, updatable, compacted: false, compacting: false, id, made: now, named: now });
                         self.lookup_dirty = true;
-                        pc
+                        (pc, need_size)
                     }
                     Err(e) => {
                         out.refused.push(format!("bottom level {va:#x}: {e}"));
@@ -744,9 +1078,46 @@ impl Native {
                 }
             };
             let scratch = align(if update { pre.UpdateScratchDataSizeInBytes } else { pre.ScratchDataSizeInBytes });
-            jobs.push(Job { va, leaves, update, vertices_at: vertex_bytes, scratch_at: scratch_bytes, dest });
-            vertex_bytes += 72 * u64::from(leaves);
+            jobs.push(Job { va, leaves, opacity, updatable, update, vertices_at: vertex_bytes, scratch_at: scratch_bytes, dest, size });
+            vertex_bytes += opacity.vertex_bytes(leaves);
             scratch_bytes += scratch;
+        }
+        let mut compact_copies: Vec<(u64, u64)> = Vec::new();
+        if do_compact {
+            let mut tries = self.to_compact.len().min(256);
+            let now = self.now;
+            let fence = crate::host::retire_stamp();
+            while tries > 0 {
+                tries -= 1;
+                let Some((va, orig_pc, new_size)) = self.to_compact.pop_front() else { break };
+                if self.dynamic.contains(&va) || jobs.iter().any(|j| j.va == va) {
+                    continue;
+                }
+                let ok = self
+                    .bottoms
+                    .get(&va)
+                    .is_some_and(|b| b.va == orig_pc && !b.updatable && !b.compacted && !b.compacting && new_size < b.size);
+                if !ok {
+                    continue;
+                }
+                let Ok((new_res, new_va, new_slot)) = self.storage(new_size, false) else {
+                    break;
+                };
+                let b = self.bottoms.get_mut(&va).expect("checked above");
+                let old_va = b.va;
+                b.compacting = true;
+                self.compacting.push_back(Compacting {
+                    va,
+                    orig_pc: old_va,
+                    new_res,
+                    new_va,
+                    new_size,
+                    new_slot,
+                    at: now,
+                    fence,
+                });
+                compact_copies.push((new_va, old_va));
+            }
         }
         // ---- top levels ----
         struct TopJob {
@@ -819,21 +1190,45 @@ impl Native {
             let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             // SAFETY: a size query.
             unsafe { self.device.GetRaytracingAccelerationStructurePrebuildInfo(&top_inputs(room, 0), &mut pre) };
-            top_jobs.push(TopJob { va, instances, scratch_at: scratch_bytes });
-            scratch_bytes += align(pre.ScratchDataSizeInBytes);
+            top_jobs.push(TopJob { va, instances, scratch_at: 0 });
+            scratch_bytes = scratch_bytes.max(align(pre.ScratchDataSizeInBytes));
         }
         self.stats.refused += out.refused.len() as u64;
-        if jobs.is_empty() && top_jobs.is_empty() {
+        if jobs.is_empty() && top_jobs.is_empty() && compact_copies.is_empty() {
             return out;
         }
         let now = self.now;
+        if !compact_copies.is_empty() {
+            unsafe {
+                list.ResourceBarrier(&[uav_barrier()]);
+                for &(dst_va, src_va) in &compact_copies {
+                    list.CopyRaytracingAccelerationStructure(dst_va, src_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                }
+                if jobs.is_empty() && top_jobs.is_empty() {
+                    list.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
+        }
+        if jobs.is_empty() && top_jobs.is_empty() {
+            return out;
+        }
+        let compact_ask_count = if do_compact && self.pending_compact.len() < 1024 {
+            jobs.iter().filter(|j| !j.updatable && !j.update).count()
+        } else {
+            0
+        };
         let buffers = (|| {
             let vertices = if vertex_bytes > 0 { Some(Self::grown(&mut self.vertices, vertex_bytes, &self.device, &mut self.retired, now)?) } else { None };
             let scratch = Self::grown(&mut self.scratch, scratch_bytes, &self.device, &mut self.retired, now)?;
-            Ok::<_, String>((vertices, scratch))
+            let postbuild = if compact_ask_count > 0 {
+                let bytes = (compact_ask_count as u64 * 16).max(256);
+                Some(Self::grown(&mut self.postbuild, bytes, &self.device, &mut self.retired, now)?)
+            } else {
+                None
+            };
+            Ok::<_, String>((vertices, scratch, postbuild))
         })();
-        self.stats.work_bytes = self.vertices.as_ref().map_or(0, |v| v.1) + self.scratch.as_ref().map_or(0, |v| v.1);
-        let (vertices, scratch) = match buffers {
+        let (vertices, scratch, postbuild) = match buffers {
             Ok(b) => b,
             Err(e) => {
                 out.refused.push(format!("scratch: {e}"));
@@ -843,7 +1238,9 @@ impl Native {
         // SAFETY: our resources.
         let scratch_va = unsafe { scratch.GetGPUVirtualAddress() };
         let stamp = self.now as u32;
-        let consts = |va: u64, count: u32, out_at: u64, entry: u32, lookup: u32| -> [u32; 8] { [va as u32, (va >> 32) as u32, count, out_at as u32, entry, lookup, stamp, 0] };
+        let consts = |va: u64, count: u32, out_at: u64, entry: u32, lookup: u32, mode: u32| -> [u32; 8] {
+            [va as u32, (va >> 32) as u32, count, out_at as u32, entry, lookup, stamp, mode]
+        };
         // SAFETY: our list, recording; our root signature and pipelines; addresses of our buffers and the caller's.
         unsafe {
             // What the title's builder wrote is there for what reads it now.
@@ -860,22 +1257,35 @@ impl Native {
                 list.SetComputeRootUnorderedAccessView(5, self.table.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(6, self.marks.GetGPUVirtualAddress());
                 for j in &jobs {
-                    let c = consts(j.va, j.leaves, j.vertices_at, 0, 0);
+                    let c = consts(j.va, j.leaves, j.vertices_at, 0, 0, u32::from(j.opacity == BlasOpacity::Mixed));
                     list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
                     list.Dispatch(j.leaves.div_ceil(64), 1, 1);
                 }
                 list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                let pb_va = postbuild.as_ref().map(|r| r.GetGPUVirtualAddress());
+                let mut compact_items: Vec<(u64, u64, u64)> = Vec::new();
                 for j in &jobs {
-                    let geometry = Self::geometry(j.leaves, vertices_va + j.vertices_at);
-                    list.BuildRaytracingAccelerationStructure(
-                        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                            DestAccelerationStructureData: j.dest,
-                            Inputs: Self::bottom_inputs(j.leaves, true, j.update, &geometry),
-                            SourceAccelerationStructureData: if j.update { j.dest } else { 0 },
-                            ScratchAccelerationStructureData: scratch_va + j.scratch_at,
-                        },
-                        None,
-                    );
+                    let geoms = Self::geometries(j.leaves, vertices_va + j.vertices_at, j.opacity);
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: j.dest,
+                        Inputs: Self::bottom_inputs(j.leaves, j.updatable, j.update, &geoms[..j.opacity.geom_count()]),
+                        SourceAccelerationStructureData: if j.update { j.dest } else { 0 },
+                        ScratchAccelerationStructureData: scratch_va + j.scratch_at,
+                    };
+                    if let Some(base) = pb_va
+                        && !j.updatable
+                        && !j.update
+                    {
+                        let idx = compact_items.len() as u64;
+                        let pb = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer: base + 16 * idx,
+                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        }];
+                        list.BuildRaytracingAccelerationStructure(&desc, Some(&pb));
+                        compact_items.push((j.va, j.dest, j.size));
+                    } else {
+                        list.BuildRaytracingAccelerationStructure(&desc, None);
+                    }
                     if j.update {
                         self.stats.refits += 1;
                     } else {
@@ -883,6 +1293,22 @@ impl Native {
                     }
                 }
                 list.ResourceBarrier(&[uav_barrier(), transition(vertices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                if let Some(pb_buf) = &postbuild
+                    && !compact_items.is_empty()
+                {
+                    let copy_bytes = (compact_items.len() as u64 * 16).max(256);
+                    if let Ok(rb) = committed(&self.device, D3D12_HEAP_TYPE_READBACK, copy_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST) {
+                        list.ResourceBarrier(&[transition(pb_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        list.CopyBufferRegion(&rb, 0, pb_buf, 0, compact_items.len() as u64 * 16);
+                        list.ResourceBarrier(&[transition(pb_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        self.pending_compact.push_back(CompactPending {
+                            readback: rb,
+                            items: compact_items,
+                            at: now,
+                            fence: crate::host::retire_stamp(),
+                        });
+                    }
+                }
             }
         }
         if !top_jobs.is_empty() {
@@ -910,7 +1336,7 @@ impl Native {
                     // structure may have more instance nodes than it said, and
                     // one past the title's count is an instance of nothing.)
                     let room = t.instances.max(j.instances);
-                    let c = consts(j.va, room, 0, t.entry as u32, lookup.1);
+                    let c = consts(j.va, room, 0, t.entry as u32, lookup.1, u32::from(split_opaque));
                     list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
                     list.SetComputeRootUnorderedAccessView(3, descs_va);
                     list.Dispatch(room.div_ceil(64), 1, 1);
@@ -930,7 +1356,7 @@ impl Native {
                 // Every now and then: the marks copied out for a later call to
                 // read, and their second part cleared.
                 if self.pending.is_none()
-                    && now >= self.looked + LOOK
+                    && now >= self.looked + rt_look()
                     && let Ok(back) = committed(&self.device, D3D12_HEAP_TYPE_READBACK, MARK_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)
                 {
                     list.ResourceBarrier(&[uav_barrier(), transition(&self.marks, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -978,10 +1404,14 @@ impl Native {
 }
 
 fn top_inputs(instances: u32, descs: u64) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = if top_fast_trace() {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+    } else {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-        // (Built anew whenever the title builds its own, every frame.)
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        Flags: flags,
         NumDescs: instances,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: descs },
@@ -1091,10 +1521,16 @@ fn item(d: usize, extra: Option<(usize, usize)>, margin: bool) -> Option<Item> {
         return None;
     }
     let mut triangles = 0u64;
+    let (mut has_opaque, mut has_non_opaque) = (false, false);
     for k in 0..count as usize {
         let g = if layout == 0 { descs + 56 * k } else { rd64(descs + 8 * k) as usize };
         if g == 0 || rd32(g) != 0 {
             continue;
+        }
+        if rd32(g + 4) & 1 != 0 {
+            has_opaque = true;
+        } else {
+            has_non_opaque = true;
         }
         let (index_format, indices, vertices) = (rd32(g + 16), rd32(g + 24), rd32(g + 28));
         triangles += u64::from(if index_format == 0 { vertices } else { indices } / 3);
@@ -1102,7 +1538,17 @@ fn item(d: usize, extra: Option<(usize, usize)>, margin: bool) -> Option<Item> {
     if margin {
         triangles += triangles / 4 + 4;
     }
-    (triangles > 0).then_some(Item::Bottom { va, triangles: triangles.min(1 << 24) as u32, update: flags & 0x20 != 0 })
+    if triangles > 0 {
+        let op = match (has_opaque, has_non_opaque) {
+            (true, false) => BlasOpacity::AllOpaque,
+            (false, true) => BlasOpacity::AllNonOpaque,
+            _ => BlasOpacity::Mixed,
+        };
+        note_opacity(va, op);
+        Some(Item::Bottom { va, triangles: triangles.min(1 << 24) as u32, update: flags & 0x20 != 0 })
+    } else {
+        None
+    }
 }
 
 /// The title's builder was called with `n` batched descriptions (80 bytes
@@ -1155,6 +1601,18 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
     // The structures' first pages, every numbered copy's view in the heap's
     // run, and the copies brought up to date when the list is sent.
     let ready = crate::memory::ready(host, heap, &addresses, &[], &[], crate::memory::Use::Reads, None)?;
+    record_with_ready(host, heap, &ready, items)
+}
+
+pub(crate) fn record_with_ready(
+    host: &crate::host::HostList,
+    heap: &crate::descriptor::host::HostHeap,
+    ready: &crate::memory::Ready,
+    items: &[Item],
+) -> Option<bool> {
+    if items.is_empty() {
+        return Some(false);
+    }
     let list: ID3D12GraphicsCommandList4 = host.list.cast().ok()?;
     let mut guard = GAME.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -1171,20 +1629,21 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
         game.frame = frame;
         // (What a list recorded 16 frames ago used has run.)
         game.native.tick(16);
-        if frame % 600 == 0 {
+        if frame % 120 == 0 {
             let s = game.native.stats;
             tracing::info!(
-                "native ray tracing: {} bottom levels built, {} refitted, {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools ({} empty pools given back to the card so far), {} MB of working memory for the builds",
+                "native ray tracing: {} bottom levels built, {} refitted, {} compacted ({} MB saved), {} top levels built, {} turned down, {} given up (no top level named them), {} of those made again so far; {} MB of PC structures in {} MB of pools ({} pools freed)",
                 s.bottoms,
                 s.refits,
+                s.compacted,
+                s.compacted_saved >> 20,
                 s.tops,
                 s.refused,
                 s.given_up,
                 s.made_again,
                 s.structure_bytes >> 20,
                 s.pool_bytes >> 20,
-                s.pools_released,
-                s.work_bytes >> 20
+                s.pools_freed
             );
         }
     }
@@ -1220,4 +1679,17 @@ fn record_here(host: &crate::host::HostList, items: &[Item]) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_and_instances_hlsl_compile() {
+        let leaves = fxc(PRELUDE, LEAVES).expect("LEAVES HLSL must compile");
+        let instances = fxc(PRELUDE, INSTANCES).expect("INSTANCES HLSL must compile");
+        assert!(!leaves.is_empty());
+        assert!(!instances.is_empty());
+    }
 }

@@ -108,10 +108,18 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
-const BETWEEN: u64 = 4 << 20;
+fn between_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("BLACKBEBE_CARD_STEPS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(4 << 20, |mb| mb.clamp(4, 64) << 20)
+    })
+}
 
 /// The most steps of a submission done this way.
-const MOST: usize = 12288;
+const MOST: usize = 32768;
 
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
@@ -257,6 +265,40 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    match plan_fills(does) {
+        Some(planned) => planned,
+        None => plan_general(does, stage, by_order, behind),
+    }
+}
+
+fn plan_fills(does: &[Does]) -> Option<Result<Vec<(usize, u32)>, &'static str>> {
+    if !does.iter().all(|d| matches!(d, Does::Fill { .. } | Does::Read { .. } | Does::Refresh { .. })) {
+        return None;
+    }
+    if does.iter().any(|d| matches!(d, Does::Read { asked: true, .. })) {
+        return Some(Err("a texture reads it"));
+    }
+    let mut out = Vec::new();
+    for (i, d) in does.iter().enumerate() {
+        if let Does::Fill { asked: true, to, .. } = *d {
+            if !to {
+                return Some(Err("a fill of memory the card cannot be given the bytes of"));
+            }
+            out.push((i, 0));
+        }
+    }
+    if out.len() > MOST {
+        return Some(Err("too many steps depend on it"));
+    }
+    Some(Ok(out))
+}
+
+fn plan_general(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    behind: &mut Option<(usize, usize)>,
+) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (BLACKBEBE_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -508,14 +550,26 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
+fn fill_targets(runs: &[&HostList], does: &[Does], steps: &[(usize, usize)], chosen: &[(usize, u32)]) -> Vec<Option<FillTo>> {
+    let mut targets: Vec<Option<FillTo>> = vec![None; does.len()];
+    let by_address: HashMap<usize, &HostList> =
+        runs.iter().rev().map(|&l| (std::ptr::from_ref::<HostList>(l) as usize, l)).collect();
+    let mut held: Option<(usize, std::sync::MutexGuard<'_, Deferred>)> = None;
+    for &(i, _) in chosen {
+        if !matches!(does[i], Does::Fill { .. }) {
+            continue;
+        }
+        let (list, step) = steps[i];
+        if held.as_ref().map(|h| h.0) != Some(list) {
+            drop(held.take());
+            held = by_address.get(&list).map(|l| (list, l.deferred()));
+        }
+        targets[i] = held.as_ref().and_then(|(_, deferred)| match deferred.copies.get(step)? {
+            Step::Fill(_, _, _, to) => to.clone(),
+            _ => None,
+        });
     }
+    targets
 }
 
 /// A step done on the card.
@@ -615,6 +669,8 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+static WHY_REFUSED: Mutex<Option<std::collections::HashMap<&'static str, u64>>> = Mutex::new(None);
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -646,7 +702,6 @@ impl Taken {
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
         // The host copies its steps held go; its commands stay until the
-        // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
@@ -678,9 +733,14 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                *WHY_REFUSED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .entry(why)
+                    .or_default() += 1;
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -693,6 +753,7 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
+        let mut targets = fill_targets(runs, &does, &steps, &chosen);
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -711,6 +772,7 @@ impl Host {
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
+        let between = between_bytes();
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -734,7 +796,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end + len as u64 > between {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -766,7 +828,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match targets[i].take() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -836,15 +898,26 @@ impl Host {
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
-        // order.)
+        let batch_cbv = crate::toggled!("BLACKBEBE_BATCH_CBV");
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+            if batch_cbv {
+                crate::descriptor::constant_slots_batch(
+                    ops.iter().filter_map(|op| match &op.to {
+                        To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                            Some((*heap, *index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    }),
+                    &own.between,
+                );
+            } else {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
             }
         });
@@ -869,7 +942,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(between_bytes())?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
@@ -904,15 +977,36 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (BLACKBEBE_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
-        d[0],
-        d[1],
-        d[2] / 1024.0,
-        d[3],
-    );
+    let reasons = WHY_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if reasons.is_empty() {
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (BLACKBEBE_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+        );
+    } else {
+        let mut list: Vec<_> = reasons.into_iter().collect();
+        list.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let summary: String = list
+            .into_iter()
+            .take(3)
+            .map(|(why, n)| format!("{why}: {n}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (BLACKBEBE_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited ({summary})",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -950,6 +1044,48 @@ mod tests {
 
     fn stuck(src: usize, len: usize) -> Does {
         Does::Fill { src, len, asked: false, to: false }
+    }
+
+    #[test]
+    fn fills_alone_are_planned_as_the_general_plan_plans_them() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..4000 {
+            let count = next(40) as usize;
+            let does: Vec<Does> = (0..count)
+                .map(|_| {
+                    let src = 0x1000 + next(64) as usize * 0x40;
+                    let len = 1 + next(0x100) as usize;
+                    match next(20) {
+                        0 => Does::Read { from: src, to: src + len, asked: next(8) == 0 },
+                        1 => Does::Refresh { shadow: 1 + next(3) as usize, from: src, to: src + len },
+                        2 => Does::Fill { src, len, asked: next(2) == 0, to: next(16) != 0 },
+                        _ => Does::Fill { src, len, asked: next(3) != 0, to: true },
+                    }
+                })
+                .collect();
+            for stage in [1, 2] {
+                for by_order in [false, true] {
+                    let mut behind = None;
+                    let general = plan_general(&does, stage, by_order, &mut behind);
+                    assert_eq!(plan_fills(&does), Some(general), "round {round}: {does:?}");
+                    assert_eq!(behind, None);
+                }
+            }
+        }
+        assert_eq!(plan_fills(&[fill(0, 4, true), copy(0x100, 0x200, 4, false)]), None);
+        assert_eq!(plan_fills(&[Does::Placed { dst: 0, src: 8, len: 4 }]), None);
+        assert_eq!(plan_fills(&[Does::Run]), None);
+        assert_eq!(plan_fills(&[]), Some(Ok(Vec::new())));
+        for count in [MOST, MOST + 1] {
+            let does: Vec<Does> = (0..count).map(|i| fill(i * 0x100, 0x40, true)).collect();
+            assert_eq!(plan_fills(&does), Some(plan_general(&does, 2, true, &mut None)), "{count}");
+        }
     }
 
     /// What is done on the card, as (place, level), in stage 2.

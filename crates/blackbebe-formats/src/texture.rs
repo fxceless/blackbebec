@@ -193,9 +193,7 @@ static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 type XorPattern = [[u32; 9]; 2];
 
 /// `64KB_R_X` on the model X, single-sampled 2D, by log2 of the element
-/// size: the console's "default swizzle mode for render targets and UAVs"
 ///, which is what a texture a compute pass
-/// writes gets when it is larger than a 64 KiB block (the console's
 /// `XGComputeOptimalSwizzleMode` answers it for 256x256 32-bit and 64-bit
 /// textures bound for unordered access, and [`XOR_4KB_S_X`]'s mode for
 /// 64x64 64-bit and 128x128 32-bit ones). An element's offset in a mip is its block's number times
@@ -204,7 +202,6 @@ type XorPattern = [[u32; 9]; 2];
 /// blocks (the page: "the X pipe swizzle spans multiple blocks"): bits 7 and
 /// 8 of x and y, past a block's own, still flip bits inside it.
 ///
-/// Measured with the console's own address computer for the PC
 /// (`XGTextureAddressComputer::GetTexelElementOffsetBytes` of the tools'
 /// the console's layout library, hardware version `the larger console's hardware version`),
 /// one coordinate bit at a time on a 16384x16384 texture, and checked
@@ -237,7 +234,6 @@ static XOR_64KB_R_X: [XorPattern; 5] = [
 ];
 
 /// `4KB_S_X`, as [`XOR_64KB_R_X`] (measured and checked the same way): the
-/// mode the console's texture library picks for small textures bound for unordered
 /// access.
 static XOR_4KB_S_X: [XorPattern; 5] = [
     [
@@ -1086,7 +1082,6 @@ mod tests {
     }
 
     /// `64KB_R_X` (the console's default for textures shaders write): every
-    /// element of every mip where the console's own address computer puts it.
     /// The sizes and the sums are its answers (the layout library,
     /// `XGCreateTexture2DComputer` with `XG_BIND_SHADER_RESOURCE |
     /// XG_BIND_UNORDERED_ACCESS`, hardware version model X): per mip, the
@@ -1132,7 +1127,6 @@ mod tests {
                 assert_eq!(sum, want, "{w}x{h} {bytes} mip {mip}: {sum:#x}");
             }
         }
-        // `4KB_S_X`, which the console's texture library picks for the two small kinds a run copies back.
         let small: [(u32, u32, u32, u32, u64, &[u64]); 5] = [
             (64, 64, 1, 8, 32_768, &[0x2a0c5a0000]),
             (128, 128, 1, 4, 65_536, &[0x540aaa10000]),
@@ -1158,7 +1152,6 @@ mod tests {
                 assert_eq!(sum, want, "4 KiB {w}x{h} {bytes} mip {mip}: {sum:#x}");
             }
         }
-        // The first elements of a 256x256 32-bit texture, as the console's address computer gives them.
         let l = Layout::new(&desc(256, 256, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
         let row: Vec<u64> = (0..10).map(|x| l.offset(0, x, 0, 0).unwrap()).collect();
         let column: Vec<u64> = (0..10).map(|y| l.offset(0, 0, y, 0).unwrap()).collect();
@@ -1169,7 +1162,6 @@ mod tests {
         assert_eq!(l.offset(0, 0, 128, 0).unwrap(), 0x2_0100);
     }
 
-    /// Linear rows tiled into `64KB_R_X` and `4KB_S_X` land at the console's
     /// offsets, byte for byte, and come back; arrays, multisampled textures
     /// and the other XOR modes are still refused.
     #[test]

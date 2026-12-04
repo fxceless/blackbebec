@@ -66,8 +66,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 90 => 0,
         _ => SPARE,
     }
+}
+
+fn pack_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_POOL_PACK").is_none_or(|v| v != "0"))
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -127,45 +133,74 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    map: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { map: BTreeMap::from([(0, size)]), free_bytes: size }
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.map.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
-        if at > start {
-            self.0.insert(start, at - start);
-        }
-        if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
-        }
+        self.take_from(start, size, at, len);
         Some(at)
     }
 
+    fn take_best(&mut self, len: u64, align: u64) -> Option<u64> {
+        if self.free_bytes < len {
+            return None;
+        }
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&start, &size) in &self.map {
+            if size < len {
+                continue;
+            }
+            let at = start.next_multiple_of(align);
+            if at + len <= start + size && best.is_none_or(|b| size < b.1) {
+                best = Some((start, size, at));
+                if size == len {
+                    break;
+                }
+            }
+        }
+        let (start, size, at) = best?;
+        self.take_from(start, size, at, len);
+        Some(at)
+    }
+
+    fn take_from(&mut self, start: u64, size: u64, at: u64, len: u64) {
+        self.map.remove(&start);
+        if at > start {
+            self.map.insert(start, at - start);
+        }
+        if at + len < start + size {
+            self.map.insert(at + len, start + size - at - len);
+        }
+        self.free_bytes -= len;
+    }
+
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.free_bytes += len;
+        if let Some((&before, &size)) = self.map.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.map.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.map.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.map.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.map.get(&0) == Some(&size)
     }
 }
 
@@ -229,13 +264,34 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if pack_on() {
+            let mut order: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.free.free_bytes >= len).then_some((b.free.free_bytes, i))
+                })
+                .collect();
+            order.sort_unstable();
+            for (_, i) in order {
+                if let Some(block) = self.blocks[i].as_mut()
+                    && let Some(start) = block.free.take_best(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -684,6 +740,9 @@ pub(crate) unsafe fn texture(
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
+        }
+        if let Some(h) = &heap {
+            crate::host::keep_low(device, h);
         }
         heap
     })?;

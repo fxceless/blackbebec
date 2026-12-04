@@ -41,7 +41,6 @@ pub const BUILD_FLAGS_PC: u32 = 0x3F;
 pub const ALLOW_UPDATE: u32 = 0x1;
 pub const ALLOW_COMPACTION: u32 = 0x2;
 pub const PERFORM_UPDATE: u32 = 0x20;
-/// The console's build flag that says a structure is built packed.
 pub const CONSOLE_DEHYDRATE: u32 = 0x4000_0000;
 /// PC SDK geometry flags.
 pub const GEOMETRY_FLAGS_PC: u32 = 0x3;
@@ -144,7 +143,6 @@ pub struct Stats {
     pub scratch_bytes: u64,
 }
 
-/// Build flags as the PC gets them: the console's packed-build flag and every other non-PC bit dropped.
 pub fn pc_build_flags(title: u32) -> u32 {
     title & BUILD_FLAGS_PC
 }
@@ -207,7 +205,6 @@ impl Ranges {
     }
 }
 
-/// retired storage in stages. Each stage is sealed with the frame it was retired in; once `after`
 /// frames have passed it is stamped with marks `M` (taken then: the GPU positions every queue has been
 /// signalled to), and released when those marks are reached. Stages are released in order.
 pub struct Stages<M, P> {
@@ -268,7 +265,6 @@ pub fn gpu_table(entries: impl Iterator<Item = (u64, u64)>) -> Vec<u32> {
     v.iter().flat_map(|&(c, p)| [c as u32, (c >> 32) as u32, p as u32, (p >> 32) as u32]).collect()
 }
 
-/// The bytes of one vertex of a ray-tracing vertex format (Direct3D 12's list for triangle geometry:
 /// the base list and the tier 1.1 list, the PC's list; a full element is counted so a range check never lets
 /// the builder read past the title's memory), or None for any other format.
 pub fn vertex_bytes(format: u32) -> Option<u64> {
@@ -282,7 +278,6 @@ pub fn vertex_bytes(format: u32) -> Option<u64> {
 }
 
 /// A title index format as the PC gets it, and the bytes of one index; None for a format no index can have.
-/// Direct3D 12's list for triangle geometry: UNKNOWN (no index buffer), R32_UINT (42),
 /// R16_UINT (57). MEASURED (run 149, rt.rs's first BLAS lines): the title passes R16_TYPELESS (53) for 16-bit
 /// index buffers (vertex format R32G32_FLOAT, 1,434 indices for 426 vertices). A typeless 16-bit index has one
 /// reading, the unsigned 16-bit one (R16_UINT); R32_TYPELESS (39) likewise R32_UINT. (The title's own DLL's CPU
@@ -390,7 +385,6 @@ pub struct Builder {
     retired: Vec<ID3D12Resource>,
     /// Pool ranges of replaced structures, freed by gpu_done: (pool, offset, bytes).
     retired_ranges: Vec<(usize, u64, u64)>,
-    /// what was retired, sealed per presented frame and released once the GPU is past it
     /// ([`Builder::seal`], [`Builder::release`]).
     sealed: Stages<Vec<(ID3D12Fence, u64)>, (Vec<ID3D12Resource>, Vec<(usize, u64, u64)>)>,
     pools: Vec<Pool>,
@@ -513,7 +507,6 @@ impl Builder {
         }
     }
 
-    /// what was retired since the last seal becomes one stage stamped `frame` (the presented-frame
     /// count). Call once a frame.
     pub fn seal(&mut self, frame: u64) {
         if !self.retired.is_empty() || !self.retired_ranges.is_empty() {
@@ -521,7 +514,6 @@ impl Builder {
         }
     }
 
-    /// stages sealed at least `after` frames before `frame` are given the GPU marks of that moment
     /// (`marks`: every queue's last signalled fence value, sched::marks); a stage whose marks are `reached` is
     /// released (pool ranges back to their pools, resources dropped). The `after` frames cover lists recorded
     /// before a structure was replaced and submitted later (the title submits a frame's lists within a few
@@ -864,7 +856,6 @@ impl Builder {
     }
 
     /// RehydrateRaytracingAccelerationStructureBatched2X(list, n, BUILD_DESC[n], overrides): each desc is "the full
-    /// build description as was originally used": built by the PC like any build; the dehydrated
     /// console data (and the per-desc override addresses) are never read.
     ///
     /// # Safety
@@ -1081,7 +1072,6 @@ impl Builder {
 
     /// CopyRaytracingAccelerationStructure(list, dst, src, mode) for console addresses: CLONE (0) and COMPACT (1)
     /// copy the PC structure of `src` into one keyed by `dst`. COMPACT uses the PC's compacted size when the
-    /// GPU has already written it (the title reads that size before it copies; it compacts),
     /// else the source's size (a compaction into a larger buffer is valid); a source not built with
     /// ALLOW_COMPACTION is cloned. Other modes are refused.
     pub fn copy(&mut self, list: &ID3D12GraphicsCommandList4, dst: u64, src: u64, mode: u32) -> Result<(), String> {
@@ -1161,7 +1151,6 @@ mod tests {
         assert_eq!(pc_build_flags(0), 0);
     }
 
-    /// retired storage is released only `after` frames past its retirement AND once the GPU marks
     /// taken then are reached; stages go in order; marks are taken once per call.
     #[test]
     fn retired_storage_waits_for_frames_then_for_the_gpu_marks() {

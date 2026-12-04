@@ -3,8 +3,6 @@
 //! test).
 //!
 //! The title's structures are in the console's node format, in title memory
-//! by address ([`crate::memory`]): a header of 64 bytes, instance nodes of
-//! 128, triangle nodes of 64, as the title's structures have them. A translated
 //! walk keeps reading the title's own instance and triangle nodes; what the
 //! PC replaces is the search for them. So the PC structure is made to name
 //! the title's nodes by number:
@@ -46,7 +44,6 @@ pub struct Header {
     pub first: u32,
 }
 
-/// The format's version this reads.
 pub const VERSION: u32 = 6;
 const BOTTOM_LEVEL: u32 = 0x8000_0000;
 /// Compressed (either way) or still packed as shipped: no nodes to read yet.

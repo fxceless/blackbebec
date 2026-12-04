@@ -50,10 +50,20 @@ pub(in crate::emit) fn native() -> bool {
     *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_NATIVE").is_ok_and(|v| v.trim() == "1"))
 }
 
+pub(in crate::emit) fn native_opaque() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NATIVE_OPAQUE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_RT_NATIVE_OPAQUE").is_ok_and(|v| v.trim() == "0") == false)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The tests' switch for [`native`].
     pub(in crate::emit) static TEST_NATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::emit) static TEST_NATIVE_OPAQUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The tests' slot of the table (their heaps are small).
     pub(in crate::emit) static TEST_NATIVE_BASE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
@@ -88,6 +98,7 @@ pub const NATIVE_TABLE_ENTRIES: u32 = 16;
 pub(super) struct Query {
     /// The ray query's handle.
     handle: V,
+    flags: u32,
     /// Variables of the thread's own. The root key of the walk under way
     /// (0: none), in two dwords.
     key_low: V,
@@ -95,8 +106,20 @@ pub(super) struct Query {
     /// That structure's root node pointer and first instance node.
     root: V,
     elements: V,
-    /// 1: an instance was handed out and its bottom level not asked for yet.
     phase: V,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkMask {
+    Const(u8),
+    Dynamic(crate::ir::Value),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkConfig {
+    flags: u32,
+    mask: WalkMask,
 }
 
 /// Where the instruction's node is.
@@ -664,15 +687,13 @@ impl<'a> Lower<'a> {
 impl<'a> Lower<'a> {
     /// The ray query and the variables of the node test at byte `offset`,
     /// made in the entry block the first time.
-    fn ray_query(&mut self, offset: usize) -> Query {
+    fn ray_query(&mut self, offset: usize, ray_flags: u32) -> Query {
         if let Some(q) = self.ray_queries.get(&offset) {
             return *q;
         }
         let entry = self.s.entry;
         let (i32t, zero) = (self.s.t.i32, self.s.m.i32(0));
-        // Every triangle comes back as a candidate (the title's own code
-        // decides what is opaque, culled or masked); no procedural ones.
-        let flags = self.s.m.i32(RAY_FLAGS);
+        let flags = self.s.m.i32(ray_flags);
         let handle = self
             .s
             .op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -684,6 +705,7 @@ impl<'a> Lower<'a> {
         };
         let q = Query {
             handle,
+            flags: ray_flags,
             key_low: var(self),
             key_high: var(self),
             root: var(self),
@@ -769,7 +791,6 @@ impl<'a> Lower<'a> {
     ///   denominator of +1 (seen from the front) or -1, when the pointer
     ///   names the candidate's triangle of the node; a miss otherwise.
     ///
-    /// The title's traversal, the console's standard one, is what this is fitted to (its stack
     /// takes any children a box test returns and breaks when a pop finds
     /// none).
     #[allow(clippy::too_many_arguments)]
@@ -783,10 +804,36 @@ impl<'a> Lower<'a> {
         high: V,
         ray: &Ray,
     ) -> Result<(), Why> {
-        let q = self.ray_query(inst.machine.offset);
+        let split_opaque = native_opaque();
+        let walk = if split_opaque {
+            analyze_walk(self.x.p, inst.machine.offset)
+        } else {
+            WalkConfig { flags: RAY_FLAGS, mask: WalkMask::Const(0xff) }
+        };
+        let (dyn_mask_v, const_mask, mask_proven) = match walk.mask {
+            WalkMask::Const(m) => (None, m, true),
+            WalkMask::Dynamic(val) => {
+                if value_dominates_inst(self.x.p, val, inst)
+                    && let Some(super::Val::I32(v)) = self.vals.get(&val).copied()
+                {
+                    (Some(v), 0xff, true)
+                } else {
+                    (None, 0xff, false)
+                }
+            }
+            WalkMask::Unknown => (None, 0xff, false),
+        };
+        let desired_flags = if !mask_proven && (walk.flags & 0x2) == 0 {
+            walk.flags | 0x2
+        } else {
+            walk.flags
+        };
+        let q = self.ray_query(inst.machine.offset, desired_flags);
+        let ray_flags = q.flags;
+        let use_committed = (ray_flags & 0x2) == 0;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (zero, one, none) = (k(self, 0), k(self, 1), k(self, bvh::NONE));
+        let (zero, one, two, three, none) = (k(self, 0), k(self, 1), k(self, 2), k(self, 3), k(self, bvh::NONE));
         let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
         // The table's slot. (The host word is asked for here, where the
         // node read through the directory asks for it: a program's user
@@ -812,6 +859,7 @@ impl<'a> Lower<'a> {
         let (same_block, else_block, start_block, trace_block) = (nb(self), nb(self), nb(self), nb(self));
         let (continue_block, commit_block, proceed_block) = (nb(self), nb(self), nb(self));
         let (candidate_block, done_block, bottom_block, box_join) = (nb(self), nb(self), nb(self), nb(self));
+        let comm_blocks = use_committed.then(|| (nb(self), nb(self), nb(self), nb(self)));
         let c = box_block;
         let key_low = self.s.m.bin(c, Bin::Or, low, kind);
         let (was_low, was_high) = (self.s.m.load(c, q.key_low), self.s.m.load(c, q.key_high));
@@ -834,13 +882,21 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(same_block, Term::CondBr(same_ray, continue_block, start_block));
-        // Another node: the bottom level of the instance handed out, or
-        // the root of a new walk.
         let phase = self.s.m.load(else_block, q.phase);
         let bottom = self.s.m.cmp(else_block, pred::EQ, phase, one);
-        self.s
-            .m
-            .terminate(else_block, Term::CondBr(bottom, bottom_block, start_block));
+        if let Some((else_comm_block, _, _, bottom_comm_block)) = comm_blocks {
+            self.s
+                .m
+                .terminate(else_block, Term::CondBr(bottom, bottom_block, else_comm_block));
+            let is_comm = self.s.m.cmp(else_comm_block, pred::EQ, phase, two);
+            self.s
+                .m
+                .terminate(else_comm_block, Term::CondBr(is_comm, bottom_comm_block, start_block));
+        } else {
+            self.s
+                .m
+                .terminate(else_block, Term::CondBr(bottom, bottom_block, start_block));
+        }
         // A new walk: the ray must be one the PC may trace, and the root one
         // of the table's.
         self.cur = start_block;
@@ -919,10 +975,18 @@ impl<'a> Lower<'a> {
         self.s.m.store(c, q.key_high, high);
         self.s.m.store(c, q.root, root);
         self.s.m.store(c, q.elements, elements);
+        self.s.m.store(c, q.phase, zero);
         let first = self.s.m.bin(c, Bin::Add, native_table, one);
         let slot = self.s.m.bin(c, Bin::Add, first, slot);
         let structure = self.s.heap_handle(c, slot, false, true, (16, 0));
-        let (flags, everything) = (k(self, RAY_FLAGS), k(self, 0xff));
+        let flags = k(self, ray_flags);
+        let mask_v = match dyn_mask_v {
+            Some(v) => {
+                let kff = k(self, 0xff);
+                self.s.m.bin(c, Bin::And, v, kff)
+            }
+            None => k(self, u32::from(const_mask)),
+        };
         self.s.op(
             c,
             "rayQuery_TraceRayInline",
@@ -933,7 +997,7 @@ impl<'a> Lower<'a> {
                 q.handle,
                 structure,
                 flags,
-                everything,
+                mask_v,
                 ray.origin[0],
                 ray.origin[1],
                 ray.origin[2],
@@ -973,9 +1037,10 @@ impl<'a> Lower<'a> {
             180,
             &[q.handle],
         );
+        let finish_target = comm_blocks.map_or(done_block, |b| b.1);
         self.s
             .m
-            .terminate(proceed_block, Term::CondBr(more, candidate_block, done_block));
+            .terminate(proceed_block, Term::CondBr(more, candidate_block, finish_target));
         // A candidate: its instance node, then the root again.
         self.cur = candidate_block;
         let c = candidate_block;
@@ -997,7 +1062,13 @@ impl<'a> Lower<'a> {
         self.cur = bottom_block;
         let c = bottom_block;
         self.native_count(c, 7);
-        let (primitive, id) = (self.ray_state(&q, "i32", 204, None), self.ray_state(&q, "i32", 202, None));
+        let (primitive, raw_id) = (self.ray_state(&q, "i32", 204, None), self.ray_state(&q, "i32", 202, None));
+        let id = if split_opaque {
+            let k7f = k(self, 0x7fffff);
+            self.s.m.bin(c, Bin::And, raw_id, k7f)
+        } else {
+            raw_id
+        };
         let node = self.s.m.bin(c, Bin::LShr, primitive, one);
         let node = self.s.m.bin(c, Bin::Add, node, id);
         let node = self.s.m.bin(c, Bin::Shl, node, k3);
@@ -1005,27 +1076,76 @@ impl<'a> Lower<'a> {
         let leaf = self.s.m.bin(c, Bin::Or, node, which);
         self.s.m.store(c, q.phase, zero);
         self.s.m.terminate(c, Term::Br(box_join));
+        let mut comm_phi_vals = None;
+        if let Some((_, check_comm_block, comm_cand_block, bottom_comm_block)) = comm_blocks {
+            self.cur = check_comm_block;
+            let status = self.ray_state(&q, "i32", 184, None);
+            let hit_t = self.ray_state(&q, "f32", 200, None);
+            let is_tri = self.s.m.cmp(check_comm_block, pred::EQ, status, one);
+            let closer = self.s.m.cmp(check_comm_block, pred::OLT, hit_t, ray.extent);
+            let has_hit = self.s.m.bin(check_comm_block, Bin::And, is_tri, closer);
+            self.s
+                .m
+                .terminate(check_comm_block, Term::CondBr(has_hit, comm_cand_block, done_block));
+            self.cur = comm_cand_block;
+            let c = comm_cand_block;
+            let index = self.ray_state(&q, "i32", 207, None);
+            let elements = self.s.m.load(c, q.elements);
+            let node = self.s.m.bin(c, Bin::Shl, index, one);
+            let node = self.s.m.bin(c, Bin::Add, node, elements);
+            let node = self.s.m.bin(c, Bin::Shl, node, k3);
+            let comm_instance = self.s.m.bin(c, Bin::Or, node, k6);
+            self.s.m.store(c, q.phase, two);
+            self.s.m.terminate(c, Term::Br(box_join));
+            self.cur = bottom_comm_block;
+            let c = bottom_comm_block;
+            let (primitive, raw_id) = (self.ray_state(&q, "i32", 210, None), self.ray_state(&q, "i32", 208, None));
+            let k7f = k(self, 0x7fffff);
+            let id = self.s.m.bin(c, Bin::And, raw_id, k7f);
+            let node = self.s.m.bin(c, Bin::LShr, primitive, one);
+            let node = self.s.m.bin(c, Bin::Add, node, id);
+            let node = self.s.m.bin(c, Bin::Shl, node, k3);
+            let which = self.s.m.bin(c, Bin::And, primitive, one);
+            let comm_leaf = self.s.m.bin(c, Bin::Or, node, which);
+            self.s.m.store(c, q.phase, three);
+            self.s.m.terminate(c, Term::Br(box_join));
+            comm_phi_vals = Some((comm_cand_block, comm_instance, bottom_comm_block, comm_leaf));
+        }
         let mut boxes = [zero; 4];
         for (n, r) in boxes.iter_mut().enumerate() {
             let phi = self.s.m.phi(box_join, i32t);
             let from = [[instance, root, none, none][n], none, [leaf, none, none, none][n]];
-            self.s.m.set_phi(
-                phi,
-                vec![(from[0], candidate_block), (from[1], done_block), (from[2], bottom_block)],
-            );
+            let mut incoming = vec![(from[0], candidate_block), (from[1], done_block), (from[2], bottom_block)];
+            if let Some((comm_cand_block, comm_instance, bottom_comm_block, comm_leaf)) = comm_phi_vals {
+                incoming.push(([comm_instance, none, none, none][n], comm_cand_block));
+                incoming.push(([comm_leaf, none, none, none][n], bottom_comm_block));
+            }
+            self.s.m.set_phi(phi, incoming);
             *r = phi;
         }
         self.s.m.terminate(box_join, Term::Br(join));
 
         // ---- a triangle ----
         let (mine_block, hit_block, triangle_join) = (nb(self), nb(self), nb(self));
+        let tri_comm_blocks = use_committed.then(|| (nb(self), nb(self), nb(self)));
         let c = triangle_block;
         self.native_count(c, 8);
         let key = self.s.m.load(c, q.key_low);
         let walking = self.s.m.cmp(c, pred::NE, key, zero);
-        self.s
-            .m
-            .terminate(c, Term::CondBr(walking, mine_block, triangle_join));
+        if let Some((tri_dispatch_block, mine_comm_block, _)) = tri_comm_blocks {
+            self.s
+                .m
+                .terminate(c, Term::CondBr(walking, tri_dispatch_block, triangle_join));
+            let phase = self.s.m.load(tri_dispatch_block, q.phase);
+            let is_comm = self.s.m.cmp(tri_dispatch_block, pred::EQ, phase, three);
+            self.s
+                .m
+                .terminate(tri_dispatch_block, Term::CondBr(is_comm, mine_comm_block, mine_block));
+        } else {
+            self.s
+                .m
+                .terminate(c, Term::CondBr(walking, mine_block, triangle_join));
+        }
         self.cur = mine_block;
         self.native_count(mine_block, 9);
         let primitive = self.ray_state(&q, "i32", 204, None);
@@ -1042,7 +1162,14 @@ impl<'a> Lower<'a> {
             self.ray_state(&q, "f32", 193, Some(0)),
             self.ray_state(&q, "f32", 193, Some(1)),
         );
-        let front = self.ray_state(&q, "i1", 191, None);
+        let mut front = self.ray_state(&q, "i1", 191, None);
+        if split_opaque {
+            let raw_id = self.ray_state(&q, "i32", 202, None);
+            let k80 = k(self, 0x800000);
+            let ccw_bits = self.s.m.bin(c, Bin::And, raw_id, k80);
+            let ccw = self.s.m.cmp(c, pred::NE, ccw_bits, zero);
+            front = self.s.m.bin(c, Bin::Xor, front, ccw);
+        }
         let (plus, minus) = (
             self.s.m.f32(1f32.to_bits()),
             self.s.m.f32((-1f32).to_bits()),
@@ -1055,13 +1182,48 @@ impl<'a> Lower<'a> {
         }
         self.s.m.store(c, q.phase, zero);
         self.s.m.terminate(c, Term::Br(triangle_join));
+        let mut tri_comm_phi = None;
+        if let Some((_, mine_comm_block, hit_comm_block)) = tri_comm_blocks {
+            self.cur = mine_comm_block;
+            let primitive = self.ray_state(&q, "i32", 210, None);
+            let which = self.s.m.bin(mine_comm_block, Bin::And, primitive, one);
+            let mine = self.s.m.cmp(mine_comm_block, pred::EQ, kind, which);
+            self.s
+                .m
+                .terminate(mine_comm_block, Term::CondBr(mine, hit_comm_block, triangle_join));
+            self.cur = hit_comm_block;
+            let c = hit_comm_block;
+            let t = self.ray_state(&q, "f32", 200, None);
+            let (i, j) = (
+                self.ray_state(&q, "f32", 194, Some(0)),
+                self.ray_state(&q, "f32", 194, Some(1)),
+            );
+            let mut front = self.ray_state(&q, "i1", 192, None);
+            let raw_id = self.ray_state(&q, "i32", 208, None);
+            let k80 = k(self, 0x800000);
+            let ccw_bits = self.s.m.bin(c, Bin::And, raw_id, k80);
+            let ccw = self.s.m.cmp(c, pred::NE, ccw_bits, zero);
+            front = self.s.m.bin(c, Bin::Xor, front, ccw);
+            let sign = self.s.m.select(c, front, plus, minus);
+            let mut comm_hit = [zero; 4];
+            for (n, x) in [t, plus, i, j].into_iter().enumerate() {
+                let x = self.s.m.bin(c, Bin::Mul, x, sign);
+                comm_hit[n] = self.as_int(x);
+            }
+            self.s.m.store(c, q.phase, zero);
+            self.s.m.store(c, q.key_low, zero);
+            self.s.m.terminate(c, Term::Br(triangle_join));
+            tri_comm_phi = Some((mine_comm_block, hit_comm_block, comm_hit));
+        }
         let mut triangle = [zero; 4];
         for n in 0..4 {
             let phi = self.s.m.phi(triangle_join, i32t);
-            self.s.m.set_phi(
-                phi,
-                vec![(miss[n], triangle_block), (miss[n], mine_block), (hit[n], hit_block)],
-            );
+            let mut incoming = vec![(miss[n], triangle_block), (miss[n], mine_block), (hit[n], hit_block)];
+            if let Some((mine_comm_block, hit_comm_block, comm_hit)) = tri_comm_phi {
+                incoming.push((miss[n], mine_comm_block));
+                incoming.push((comm_hit[n], hit_comm_block));
+            }
+            self.s.m.set_phi(phi, incoming);
             triangle[n] = phi;
         }
         self.s.m.terminate(triangle_join, Term::Br(join));
@@ -1084,6 +1246,478 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// The ray flags of every native query: force non-opaque (0x2) and skip
-/// procedural primitives (0x200).
 const RAY_FLAGS: u32 = 0x202;
+
+fn analyze_walk(p: &crate::ir::Program, bvh_offset: usize) -> WalkConfig {
+    let fallback = WalkConfig { flags: RAY_FLAGS, mask: WalkMask::Unknown };
+    let mut seq: Vec<&Inst> = Vec::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let off = inst.machine.offset;
+            if off > bvh_offset && off <= bvh_offset.saturating_add(4096) {
+                seq.push(inst);
+            }
+        }
+    }
+    seq.sort_unstable_by_key(|i| i.machine.offset);
+    seq.dedup_by_key(|i| i.machine.offset);
+    if let Some(next_bvh) = seq.iter().position(|i| i.name().starts_with("image_bvh")) {
+        seq.truncate(next_bvh);
+    }
+    if seq.is_empty() {
+        return fallback;
+    }
+
+    let mut mask = WalkMask::Unknown;
+    if let Some(inst_idx) = seq.iter().position(|i| {
+        matches!(i.name(), "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+            && matches!(&i.fields, Fields::Valu(v) if v.src.contains(&Operand::Const(134)))
+    }) {
+        let end = (inst_idx + 12).min(seq.len());
+        let mut shl24: Option<(u8, crate::ir::Value)> = None;
+        for ins in &seq[inst_idx + 1..end] {
+            let name = ins.name();
+            if name.starts_with("s_and_saveexec_") {
+                break;
+            }
+            match (name, &ins.fields) {
+                ("v_cmp_lt_u32", Fields::Valu(v))
+                    if v.src.first() == Some(&Operand::Literal(0x00ff_ffff)) =>
+                {
+                    mask = WalkMask::Const(0xff);
+                    break;
+                }
+                ("s_lshl_b32", Fields::Sop { dst: Some(Operand::Scalar { code: dst_s, .. }), src, .. })
+                    if src.get(1) == Some(&Operand::Const(152)) =>
+                {
+                    if let Some(Operand::Scalar { code: src_s, .. }) = src.first()
+                        && let Some(val) = ins.read(Reg::S(*src_s))
+                    {
+                        shl24 = Some((*dst_s, val));
+                    }
+                }
+                ("v_and_b32", Fields::Valu(v)) => {
+                    if let Some(Operand::Literal(lit)) = v.src.iter().find(|o| matches!(o, Operand::Literal(_)))
+                        && *lit != 0
+                        && (*lit & 0x00ff_ffff) == 0
+                    {
+                        mask = WalkMask::Const((*lit >> 24) as u8);
+                        break;
+                    }
+                    if let Some((dst_s, val)) = shl24
+                        && v.src.iter().any(|o| matches!(o, Operand::Scalar { code, .. } if *code == dst_s))
+                    {
+                        mask = WalkMask::Dynamic(val);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Some(bfi_idx) = seq.iter().position(|i| {
+        i.name() == "v_bfi_b32"
+            && matches!(&i.fields, Fields::Valu(v) if v.src.first() == Some(&Operand::Const(188)))
+    }) else {
+        return WalkConfig { flags: RAY_FLAGS, mask };
+    };
+    let state_reg = match &seq[bfi_idx].fields {
+        Fields::Valu(v) => v.dst,
+        _ => None,
+    };
+
+    let pre_start = bfi_idx.saturating_sub(12);
+    let Some(ao_rel) = seq[pre_start..bfi_idx].iter().rposition(|i| {
+        i.name() == "v_and_or_b32"
+            && matches!(&i.fields, Fields::Valu(v) if v.src.get(1) == Some(&Operand::Const(131)))
+    }) else {
+        return WalkConfig { flags: RAY_FLAGS, mask };
+    };
+    let ao_idx = pre_start + ao_rel;
+
+    let cull_start = ao_idx.saturating_sub(6);
+    let mut cull_flag: Option<u32> = None;
+    for ins in seq[cull_start..ao_idx].iter().rev() {
+        if ins.name() == "v_mul_i32_i24"
+            && let Fields::Valu(v) = &ins.fields
+        {
+            for op in &v.src {
+                match *op {
+                    Operand::Const(128) => {
+                        cull_flag = Some(0x00);
+                        break;
+                    }
+                    Operand::Const(129) => {
+                        cull_flag = Some(0x10);
+                        break;
+                    }
+                    Operand::Const(193) => {
+                        cull_flag = Some(0x20);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if cull_flag.is_some() {
+                break;
+            }
+        }
+    }
+
+    let raw_opacity: Option<u32> = match &seq[ao_idx].fields {
+        Fields::Valu(v) => match v.src.get(2) {
+            Some(Operand::Const(136)) => Some(0x02),
+            Some(Operand::Const(132)) => Some(0x01),
+            Some(op @ Operand::Vector { .. }) => {
+                let def_start = ao_idx.saturating_sub(8);
+                let direct_instance_flags = seq[def_start..ao_idx]
+                    .iter()
+                    .rev()
+                    .find(|i| matches!(&i.fields, Fields::Valu(val) if val.dst == Some(*op)))
+                    .is_some_and(|i| {
+                        i.name() == "v_and_b32"
+                            && matches!(&i.fields, Fields::Valu(val) if val.sdwa.is_some())
+                    });
+                direct_instance_flags.then_some(0x00)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let Some(opacity) = raw_opacity else {
+        return WalkConfig { flags: RAY_FLAGS | cull_flag.unwrap_or(0), mask };
+    };
+    if opacity == 0x02 {
+        return WalkConfig { flags: RAY_FLAGS | cull_flag.unwrap_or(0), mask };
+    }
+    let Some(cull) = cull_flag else {
+        return WalkConfig { flags: RAY_FLAGS, mask };
+    };
+
+    let Some(leaf_rel) = seq[bfi_idx + 1..].iter().position(|i| match (i.name(), &i.fields) {
+        ("v_cmpx_gt_u32", Fields::Valu(v)) => v.src.first() == Some(&Operand::Const(132)),
+        ("v_cmpx_lt_u32", Fields::Valu(v)) => v.src.get(1) == Some(&Operand::Const(132)),
+        ("v_cmpx_le_u32", Fields::Valu(v)) => v.src.get(1) == Some(&Operand::Const(131)),
+        _ => false,
+    }) else {
+        return WalkConfig { flags: RAY_FLAGS | cull, mask };
+    };
+    let leaf_idx = bfi_idx + 1 + leaf_rel;
+    let leaf_end = (leaf_idx + 40).min(seq.len());
+    let mut tmin_zero = false;
+    let mut cull_opacity_used = false;
+    for ins in &seq[leaf_idx + 1..leaf_end] {
+        let name = ins.name();
+        if name.starts_with("s_and_saveexec_") {
+            break;
+        }
+        match (name, &ins.fields) {
+            ("v_cmp_gt_f32", Fields::Valu(v)) if v.src.first() == Some(&Operand::Const(128)) => {
+                tmin_zero = true;
+            }
+            ("v_cmp_lt_f32", Fields::Valu(v)) if v.src.get(1) == Some(&Operand::Const(128)) => {
+                tmin_zero = true;
+            }
+            ("v_bfe_u32", Fields::Valu(v))
+                if state_reg.is_some()
+                    && v.src.first().copied() == state_reg
+                    && v.src.get(1) == Some(&Operand::Const(132))
+                    && v.src.get(2) == Some(&Operand::Const(130)) =>
+            {
+                cull_opacity_used = true;
+            }
+            _ => {}
+        }
+    }
+
+    if tmin_zero && !cull_opacity_used {
+        WalkConfig { flags: 0x200 | cull | opacity, mask }
+    } else {
+        WalkConfig { flags: RAY_FLAGS | cull, mask }
+    }
+}
+
+fn value_dominates_inst(p: &crate::ir::Program, val: crate::ir::Value, target: &Inst) -> bool {
+    if p.inputs.iter().any(|&(_, v)| v == val) {
+        return true;
+    }
+    let Some(target_key) = target.writes.first().map(|w| w.1) else {
+        return false;
+    };
+    let mut target_loc = None;
+    let mut def_loc = None;
+    for (bi, b) in p.blocks.iter().enumerate() {
+        if b.phis.iter().any(|phi| phi.value == val) {
+            def_loc = Some((bi, None));
+        }
+        for (ii, ins) in b.insts.iter().enumerate() {
+            if ins.writes.iter().any(|&(_, v)| v == val) {
+                def_loc = Some((bi, Some(ii)));
+            }
+            if ins.machine.offset == target.machine.offset
+                && ins.writes.first().map(|w| w.1) == Some(target_key)
+            {
+                target_loc = Some((bi, ii));
+            }
+        }
+    }
+    let (Some((def_b, def_i)), Some((tgt_b, tgt_i))) = (def_loc, target_loc) else {
+        return false;
+    };
+    if def_b == tgt_b {
+        return def_i.is_none_or(|i| i < tgt_i);
+    }
+    if def_b == 0 {
+        return true;
+    }
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        if b == tgt_b {
+            return false;
+        }
+        for next in p.blocks[b].exit.successors() {
+            if next != def_b && !seen[next] {
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod opaque_tests {
+    use super::*;
+    use crate::ir;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+
+    fn decode_program(words: &[u32]) -> ir::Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ir::build(&code, false, 64).expect("valid RDNA2")
+    }
+
+    fn bvh_inst_words() -> [u32; 5] {
+        [0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]
+    }
+
+    #[test]
+    fn analyze_walk_extracts_opaque_cull_and_const_mask() {
+        let mut w = Vec::new();
+        w.extend(bvh_inst_words());
+        w.extend([
+            0x7DA4_7E86,
+            0x3668_4CFF, 0xDA00_0000,
+            0xBE81_3C01,
+            0x1266_6933,
+            0x3668_4EF9, 0x0386_0618,
+            0x1266_6681,
+            0xD771_0033, 0x04D1_0733,
+            0x3466_6682,
+            0xD54A_0030, 0x04C2_66BC,
+            0x7DA8_7684,
+            0xD404_0001, 0x0002_6880,
+            0xBE82_3C01,
+            0xD548_003C, 0x0209_0930,
+            0xBF81_0000,
+        ]);
+        let p = decode_program(&w);
+        let cfg = analyze_walk(&p, 0);
+        assert_eq!(cfg.flags, 0x210);
+        assert_eq!(cfg.mask, WalkMask::Const(0xDA));
+    }
+
+    #[test]
+    fn analyze_walk_extracts_dynamic_sgpr_mask_and_opaque() {
+        let mut w = vec![
+            0xBEB4_03FF, 0x0000_0058,
+        ];
+        let bvh_off = w.len() * 4;
+        w.extend(bvh_inst_words());
+        w.extend([
+            0x7DA4_7E86,
+            0x8F03_9834,
+            0x3668_5803,
+            0xBE81_3C01,
+            0x1266_6933,
+            0x3668_4EF9, 0x0386_0618,
+            0x1266_6681,
+            0xD771_0033, 0x04D1_0733,
+            0x3466_6682,
+            0xD54A_0030, 0x04C2_66BC,
+            0x7DA8_7684,
+            0xD404_0001, 0x0002_6880,
+            0xBE82_3C01,
+            0xBF81_0000,
+        ]);
+        let p = decode_program(&w);
+        let cfg = analyze_walk(&p, bvh_off);
+        assert_eq!(cfg.flags, 0x210);
+        let WalkMask::Dynamic(val) = cfg.mask else {
+            panic!("expected dynamic mask, got {:?}", cfg.mask);
+        };
+        let bvh_inst = p.blocks[0].insts.iter().find(|i| i.machine.offset == bvh_off).unwrap();
+        assert!(value_dominates_inst(&p, val, bvh_inst));
+    }
+
+    #[test]
+    fn analyze_walk_keeps_force_non_opaque_with_const_mask() {
+        let mut w = Vec::new();
+        w.extend(bvh_inst_words());
+        w.extend([
+            0x7DA4_6E86,
+            0x3656_4AFF, 0x5800_0000,
+            0xBE81_3C01,
+            0x1254_572A,
+            0x1254_5480,
+            0xD771_002A, 0x0221_072A,
+            0x3454_5482,
+            0xD54A_0023, 0x048E_54BC,
+            0xBF81_0000,
+        ]);
+        let p = decode_program(&w);
+        let cfg = analyze_walk(&p, 0);
+        assert_eq!(cfg.flags, 0x202);
+        assert_eq!(cfg.mask, WalkMask::Const(0x58));
+    }
+
+    #[test]
+    fn analyze_walk_falls_back_when_tmin_nonzero_or_cull_opaque_used() {
+        let mut w1 = Vec::new();
+        w1.extend(bvh_inst_words());
+        w1.extend([
+            0x7DA4_7E86,
+            0x3668_4CFF, 0xDA00_0000,
+            0x1266_6933,
+            0x3668_4EF9, 0x0386_0618,
+            0x1266_6681,
+            0xD771_0033, 0x04D1_0733,
+            0x3466_6682,
+            0xD54A_0030, 0x04C2_66BC,
+            0x7DA8_7684,
+            0xBE82_3C01,
+            0xBF81_0000,
+        ]);
+        let cfg1 = analyze_walk(&decode_program(&w1), 0);
+        assert_eq!(cfg1.flags, 0x212);
+
+        let mut w2 = Vec::new();
+        w2.extend(bvh_inst_words());
+        w2.extend([
+            0x7DA4_7E86,
+            0x3668_4CFF, 0xDA00_0000,
+            0x1266_6933,
+            0x3668_4EF9, 0x0386_0618,
+            0x1266_6681,
+            0xD771_0033, 0x04D1_0733,
+            0x3466_6682,
+            0xD54A_0030, 0x04C2_66BC,
+            0x7DA8_7684,
+            0xD548_003C, 0x0209_0930,
+            0xD404_0001, 0x0002_6880,
+            0xBE82_3C01,
+            0xBF81_0000,
+        ]);
+        let cfg2 = analyze_walk(&decode_program(&w2), 0);
+        assert_eq!(cfg2.flags, 0x212);
+    }
+
+    #[test]
+    fn committed_opaque_bvh_native_dxil_validates() {
+        let mut w = vec![
+            0xBE85_0380,
+            0xF408_0202, 0xFA00_0000,
+            0xF408_0302, 0xFA00_0020,
+            0x3428_0086,
+            0xE038_1000, 0x8002_0114,
+            0xE038_1010, 0x8002_0514,
+            0xE038_1020, 0x8002_0914,
+            0xBE96_03FF, 0x0000_00DA,
+            0xBE98_0380,
+            0xBE99_0B81,
+            0xBE9A_03C1,
+            0xBE9B_03FF, 0x8900_03FF,
+            0x7E60_0280,
+            0x7E66_0280,
+            0x7E68_0280,
+        ];
+        w.extend(bvh_inst_words());
+        w.extend([
+            0xBE94_037E,
+            0x7DA4_1A86,
+            0x8F03_9816,
+            0x3668_1A03,
+            0xBE81_3C01,
+            0x1266_6933,
+            0x3668_1AF9, 0x0386_0618,
+            0x1266_6681,
+            0xD771_0033, 0x04D1_0733,
+            0x3466_6682,
+            0xD54A_0030, 0x04C2_66BC,
+            0xBEFE_0314,
+            0x7DA8_1A84,
+            0xD404_0001, 0x0002_6880,
+            0xBE82_3C01,
+            0xBEFE_0314,
+            0x342A_0084,
+            0xE078_1000, 0x8003_0D15,
+            0xBF81_0000,
+        ]);
+        let table = |kind, at| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let np = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 56,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![table(ResourceType::Srv, 0), table(ResourceType::Uav, 8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        TEST_NATIVE.set(true);
+        TEST_NATIVE_OPAQUE.set(Some(true));
+        TEST_NATIVE_BASE.set(2);
+        let p = ir::build(&np.code, np.wave64, np.vgprs).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &np.layout, np.stage, Some(&st)).expect("resource::track");
+        let io = crate::io::raise(&p, &np).expect("io::raise");
+        let lowered = super::super::lower(&super::super::Parts {
+            native: &np,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        TEST_NATIVE.set(false);
+        TEST_NATIVE_OPAQUE.set(None);
+        TEST_NATIVE_BASE.set(0);
+        let mut lowered = lowered.expect("committed-opaque bvh_native must lower");
+        let v = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        );
+        if let Ok(mut v) = v {
+            v.validate(&mut lowered.dxil)
+                .expect("dxil.dll validation of committed-opaque bvh_native failed");
+        }
+    }
+}

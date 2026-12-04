@@ -11,12 +11,10 @@
 //! memory one 64 KiB page at a time, and most of a window's cell is not
 //! mapped or lies below every ask.
 //!
-//! The documents. On the console this memory is page-mapped for the GPU. Microsoft, "Uploading resources": reserved resources "can be
 //! mapped to a heap at a 64KB tile granularity with UpdateTileMappings";
 //! D3D12_TILED_RESOURCES_TIER_2: "Reading from NULL-mapped tiles treat that
 //! sampled value as zero. Writes to NULL-mapped tiles are discarded."
 //! NVIDIA, "Advanced API Performance: Memory and Resources": accesses "from
-//! system memory have high latency"; batch the mapping calls.
 //!
 //! So a window's card side is a reserved buffer of the window's size: the
 //! same key, the same address arithmetic, no memory. A 64 KiB tile of it is
@@ -56,7 +54,6 @@
 //! submission's own memory. The second proof run (probe9) showed what that
 //! costs with every window on the card: CPU's sides in the working set
 //! 2.82 to 3.05 GB against 1.61 GB, which the giving back (30 MB a second
-//! asked back) did not bring down. Its page on heap types has
 //! the PC's way in one sentence: the default heap is "typically populated
 //! through resources in upload heaps"; nothing there keeps the bytes a
 //! third time. So a refresh of such a window only notes the range
@@ -69,26 +66,50 @@
 //!
 //! `BLACKBEBE_WINDOWS_SPARSE=0`: windows as before.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::shadow::Shadow;
 
 /// The card's tile.
 pub(crate) const TILE: usize = 64 << 10;
 
-/// Tiles in one heap of the pool (64 MiB).
-const HEAP_TILES: u32 = 1024;
+fn heap_tiles() -> u32 {
+    static TILES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        let mb = std::env::var("BLACKBEBE_SPARSE_HEAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(16)
+            .clamp(8, 64);
+        let mb = (mb.div_ceil(4) * 4).min(64);
+        mb * 16
+    })
+}
+
+fn sweep_unmapped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SPARSE_SWEEP_UNMAPPED").is_some_and(|v| v == "1"))
+}
 
 /// Now, or since the start: windows made this way that are alive; the bytes
 /// of the tiles they hold; tiles given so far; tiles taken back so far;
 /// mapping calls; their microseconds; the bytes of the pool's heaps; tiles
 /// that could not be had (their bytes wait for the next submission); the
 /// bytes of the windows alive; the tiles of the windows alive that shaders
-/// may write (they keep their memory).
-pub(crate) static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+pub(crate) fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SPARSE_COMPACT").is_some_and(|v| v != "0"))
+}
+
+const COMPACT_BATCH: usize = 64;
+const COMPACT_VICTIM_MAX: u32 = 256;
 
 /// Since the last line: bytes of title memory read for the sends of windows
 /// whose CPU's side is not written, their ranges, and the microseconds.
@@ -192,7 +213,7 @@ pub(crate) fn on() -> bool {
 /// One heap of the pool: which of its tiles are taken.
 struct Heap {
     heap: ID3D12Heap,
-    taken: [u64; (HEAP_TILES / 64) as usize],
+    taken: Vec<u64>,
     count: u32,
 }
 
@@ -203,19 +224,178 @@ unsafe impl Send for Heap {}
 /// The pool's heaps by place; a place is empty after its heap went back to
 /// the card.
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
+static RESTING_TILES: Mutex<VecDeque<(u64, u32, u32)>> = Mutex::new(VecDeque::new());
+static ALIVE: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static COMPACT_SCRATCH: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+static COMPACT_TICK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn register(shadow: &Arc<Shadow>) {
+    let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if alive.len() >= 2048 {
+        alive.retain(|w| w.strong_count() > 0);
+    }
+    alive.push(Arc::downgrade(shadow));
+}
+
+fn reclaim_rested(pool: &mut [Option<Heap>]) {
+    let mut resting = RESTING_TILES.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(&(stamp, place, tile)) = resting.front() {
+        if !crate::host::retired_past(stamp) {
+            break;
+        }
+        resting.pop_front();
+        if let Some(Some(h)) = pool.get_mut(place as usize) {
+            let (word, bit) = ((tile / 64) as usize, tile % 64);
+            if h.taken[word] >> bit & 1 != 0 {
+                h.taken[word] &= !(1 << bit);
+                h.count -= 1;
+            }
+        }
+    }
+    let ht = heap_tiles();
+    let live_count = pool.iter().flatten().count();
+    let mut remaining = live_count;
+    let mut to_retire = Vec::new();
+    for (idx, slot) in pool.iter_mut().enumerate() {
+        if remaining <= 1 {
+            break;
+        }
+        let empty = slot.as_ref().is_some_and(|h| h.count == 0)
+            && !resting.iter().any(|r| r.1 as usize == idx);
+        if empty {
+            if let Some(h) = slot.take() {
+                to_retire.push(h.heap);
+                STATS[6].fetch_sub(u64::from(ht) * TILE as u64, Ordering::Relaxed);
+                STATS[11].fetch_add(1, Ordering::Relaxed);
+                remaining -= 1;
+            }
+        }
+    }
+    drop(resting);
+    for h in to_retire {
+        crate::host::retire(h);
+    }
+}
+
+pub(crate) fn reclaim() {
+    if !on() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    reclaim_rested(&mut pool);
+}
+
+pub(crate) fn sweep_unmapped() {
+    if !on() || !sweep_unmapped_on() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let ht = heap_tiles();
+    let shadows: Vec<Arc<Shadow>> = {
+        let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+        alive.retain(|w| w.strong_count() > 0);
+        alive.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut total_tiles = 0u64;
+    for shadow in shadows {
+        let Some(tiles) = shadow.sparse() else {
+            continue;
+        };
+        if tiles.given.load(Ordering::Relaxed) == 0 || !shadow.direct() {
+            continue;
+        }
+        let base = shadow.span().0 as usize;
+        let mut slots = tiles.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = tiles.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unmapped = tiles.unmapped.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drop_tiles: Vec<u32> = Vec::new();
+        for (idx, &s) in slots.iter().enumerate() {
+            if s == 0 || kept[idx] {
+                unmapped[idx] = 0;
+                continue;
+            }
+            let addr = base + idx * TILE;
+            let there = crate::texture::committed(addr as *const u8, TILE)
+                || crate::inplace::pages_shown_at(&[addr])[0].is_some();
+            if there {
+                unmapped[idx] = 0;
+            } else {
+                let strikes = unmapped[idx].saturating_add(1);
+                if strikes >= 2 {
+                    unmapped[idx] = 0;
+                    drop_tiles.push(idx as u32);
+                } else {
+                    unmapped[idx] = strikes;
+                }
+            }
+        }
+        drop(unmapped);
+        drop(kept);
+        if drop_tiles.is_empty() {
+            continue;
+        }
+        map(&host.queue, &shadow.buffer, &drop_tiles, None);
+        let mut held: Vec<(u32, u32)> = Vec::with_capacity(drop_tiles.len());
+        for &tile in &drop_tiles {
+            let s = std::mem::take(&mut slots[tile as usize]);
+            if s != 0 {
+                let k = s - 1;
+                held.push((k / ht, k % ht));
+            }
+            shadow.clear_tile(tile as usize);
+        }
+        drop(slots);
+        if !held.is_empty() {
+            let bytes = held.len() as u64 * TILE as u64;
+            tiles.given.fetch_sub(bytes, Ordering::Relaxed);
+            STATS[1].fetch_sub(bytes, Ordering::Relaxed);
+            STATS[3].fetch_add(held.len() as u64, Ordering::Relaxed);
+            crate::shadow::window_card_moved(bytes, false);
+            total_tiles += held.len() as u64;
+            give_back(&held);
+        }
+    }
+    if total_tiles > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep: {} unmapped sparse window tiles returned ({} KiB)",
+                total_tiles,
+                (total_tiles * TILE as u64) >> 10
+            )
+        });
+    }
+    reclaim();
+}
 
 /// Up to `count` tiles, each (place of its heap, tile in it), from the
-/// lowest places first so that the highest heaps empty; fewer if the card
-/// gives no more heaps.
-fn take(device: &ID3D12Device, count: usize) -> Vec<(u32, u32)> {
+fn take_ex(device: &ID3D12Device, count: usize, avoid: Option<u32>, allow_grow: bool) -> Vec<(u32, u32)> {
+    let ht = heap_tiles();
     let mut out = Vec::with_capacity(count);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    reclaim_rested(&mut pool);
     while out.len() < count {
-        let place = match pool.iter().position(|h| h.as_ref().is_some_and(|h| h.count < HEAP_TILES)) {
+        let place = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                if avoid == Some(i as u32) {
+                    return None;
+                }
+                let h = h.as_ref()?;
+                (h.count < ht).then_some((h.count, i))
+            })
+            .max_by_key(|&(c, _)| c)
+            .map(|(_, i)| i);
+        let place = match place {
             Some(place) => place,
             None => {
+                if !allow_grow {
+                    break;
+                }
                 let desc = D3D12_HEAP_DESC {
-                    SizeInBytes: u64::from(HEAP_TILES) * TILE as u64,
+                    SizeInBytes: u64::from(ht) * TILE as u64,
                     Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     Alignment: 0,
                     Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -234,8 +414,8 @@ fn take(device: &ID3D12Device, count: usize) -> Vec<(u32, u32)> {
                 };
                 // What draws read of title memory: kept on the card ahead of the rest.
                 crate::host::keep_first(device, &heap);
-                STATS[6].fetch_add(u64::from(HEAP_TILES) * TILE as u64, Ordering::Relaxed);
-                let fresh = Heap { heap, taken: [0; (HEAP_TILES / 64) as usize], count: 0 };
+                STATS[6].fetch_add(u64::from(ht) * TILE as u64, Ordering::Relaxed);
+                let fresh = Heap { heap, taken: vec![0; (ht / 64) as usize], count: 0 };
                 match pool.iter().position(Option::is_none) {
                     Some(place) => {
                         pool[place] = Some(fresh);
@@ -251,7 +431,7 @@ fn take(device: &ID3D12Device, count: usize) -> Vec<(u32, u32)> {
         let Some(h) = pool[place].as_mut() else {
             break;
         };
-        while out.len() < count && h.count < HEAP_TILES {
+        while out.len() < count && h.count < ht {
             let Some(word) = h.taken.iter().position(|&w| w != u64::MAX) else {
                 break;
             };
@@ -264,28 +444,183 @@ fn take(device: &ID3D12Device, count: usize) -> Vec<(u32, u32)> {
     out
 }
 
-/// Gives `tiles` (place, tile) back; a heap with no tile taken goes back to
-/// the card unless it is the pool's only one. Called when the mapping that
-/// showed them is gone from the queue's point of view: after the call that
-/// took them from their window, or when the window's copy is dropped
-/// (nothing on the card reads through it any more, as for any host buffer
-/// that is dropped).
+fn take(device: &ID3D12Device, count: usize) -> Vec<(u32, u32)> {
+    take_ex(device, count, None, true)
+}
+
 fn give_back(tiles: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    for &(place, tile) in tiles {
-        let Some(Some(h)) = pool.get_mut(place as usize) else {
-            continue;
-        };
-        let (word, bit) = ((tile / 64) as usize, tile % 64);
-        if h.taken[word] >> bit & 1 != 0 {
-            h.taken[word] &= !(1 << bit);
-            h.count -= 1;
-        }
-        if h.count == 0 && pool.iter().flatten().count() > 1 {
-            pool[place as usize] = None;
-            STATS[6].fetch_sub(u64::from(HEAP_TILES) * TILE as u64, Ordering::Relaxed);
+    if tiles.is_empty() {
+        return;
+    }
+    let stamp = crate::host::retire_stamp();
+    {
+        let mut resting = RESTING_TILES.lock().unwrap_or_else(|e| e.into_inner());
+        for &(place, tile) in tiles {
+            resting.push_back((stamp, place, tile));
         }
     }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    reclaim_rested(&mut pool);
+}
+
+fn rollback_unused(tiles: &[(u32, u32)]) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for &(place, tile) in tiles {
+        if let Some(Some(h)) = pool.get_mut(place as usize) {
+            let (word, bit) = ((tile / 64) as usize, tile % 64);
+            if h.taken[word] >> bit & 1 != 0 {
+                h.taken[word] &= !(1 << bit);
+                h.count -= 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn compact<L>(
+    queue: &ID3D12CommandQueue,
+    host: &crate::host::Host,
+    mut get_list: impl FnMut() -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, L)>,
+    mut keep_list: impl FnMut((ID3D12CommandAllocator, ID3D12GraphicsCommandList, L)),
+) -> Vec<Arc<Shadow>> {
+    if !compact_on() || !on() {
+        return Vec::new();
+    }
+    if COMPACT_TICK.fetch_add(1, Ordering::Relaxed) % 8 != 0 {
+        return Vec::new();
+    }
+    let ht = heap_tiles();
+    let victim_max = COMPACT_VICTIM_MAX.min(ht / 2);
+    let candidates: Vec<u32> = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim_rested(&mut pool);
+        let mut live_heaps = 0usize;
+        let mut total_free = 0u32;
+        let mut cands: Vec<(u32, u32)> = Vec::new();
+        for (i, slot) in pool.iter().enumerate() {
+            let Some(h) = slot.as_ref() else { continue };
+            live_heaps += 1;
+            total_free = total_free.saturating_add(ht - h.count);
+            if h.count > 0 && h.count <= victim_max {
+                cands.push((h.count, i as u32));
+            }
+        }
+        cands.sort_unstable();
+        if live_heaps > 1 && total_free >= 2 * ht {
+            cands
+                .into_iter()
+                .filter(|&(vcount, _)| (total_free - (ht - vcount)) >= vcount + 64)
+                .map(|(_, vplace)| vplace)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut victim_place = 0u32;
+    let mut moves: Vec<(Arc<Shadow>, u32, u32)> = Vec::new();
+    {
+        let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+        alive.retain(|w| w.strong_count() > 0);
+        for cand in candidates {
+            for w in alive.iter() {
+                if moves.len() >= COMPACT_BATCH {
+                    break;
+                }
+                let Some(shadow) = w.upgrade() else { continue };
+                let Some(tiles) = shadow.sparse() else { continue };
+                let slots = tiles.slots.lock().unwrap_or_else(|e| e.into_inner());
+                for (buf_tile, &s) in slots.iter().enumerate() {
+                    if s != 0 && (s - 1) / ht == cand {
+                        moves.push((shadow.clone(), buf_tile as u32, (s - 1) % ht));
+                        if moves.len() >= COMPACT_BATCH {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !moves.is_empty() {
+                victim_place = cand;
+                break;
+            }
+        }
+    }
+    if moves.is_empty() {
+        return Vec::new();
+    }
+    let scratch = {
+        let mut guard = COMPACT_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let made = host.sparse_buffer((COMPACT_BATCH * TILE) as u64);
+            if let Some(ref b) = made {
+                crate::host::name(b, || "sparse tile compaction scratch (0 VRAM)".into());
+            }
+            *guard = made;
+        }
+        guard.clone()
+    };
+    let Some(scratch) = scratch else {
+        return Vec::new();
+    };
+    let dst_tiles = take_ex(&host.device, moves.len(), Some(victim_place), false);
+    if dst_tiles.is_empty() {
+        return Vec::new();
+    }
+    moves.truncate(dst_tiles.len());
+    let Some((allocator, list, extra)) = get_list() else {
+        rollback_unused(&dst_tiles);
+        return Vec::new();
+    };
+    let scratch_indices: Vec<u32> = (0..moves.len() as u32).collect();
+    map(queue, &scratch, &scratch_indices, Some(&dst_tiles));
+    let recorded = unsafe {
+        (|| -> windows::core::Result<()> {
+            allocator.Reset()?;
+            list.Reset(&allocator, None)?;
+            for (k, (shadow, buf_tile, _)) in moves.iter().enumerate() {
+                list.CopyBufferRegion(&scratch, k as u64 * TILE as u64, &shadow.buffer, u64::from(*buf_tile) * TILE as u64, TILE as u64);
+            }
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            Ok(())
+        })()
+    };
+    if recorded.is_err() {
+        map(queue, &scratch, &scratch_indices, None);
+        rollback_unused(&dst_tiles);
+        keep_list((allocator, list, extra));
+        return Vec::new();
+    }
+    keep_list((allocator, list, extra));
+    let mut old_tiles: Vec<(u32, u32)> = Vec::with_capacity(moves.len());
+    let mut kept_shadows: Vec<Arc<Shadow>> = Vec::new();
+    let mut i = 0usize;
+    while i < moves.len() {
+        let shadow = moves[i].0.clone();
+        let mut buf_tiles = Vec::new();
+        let mut new_locs = Vec::new();
+        while i < moves.len() && Arc::ptr_eq(&moves[i].0, &shadow) {
+            let (_, buf_tile, old_heap_tile) = moves[i];
+            let new_loc = dst_tiles[i];
+            buf_tiles.push(buf_tile);
+            new_locs.push(new_loc);
+            old_tiles.push((victim_place, old_heap_tile));
+            i += 1;
+        }
+        map(queue, &shadow.buffer, &buf_tiles, Some(&new_locs));
+        if let Some(tiles) = shadow.sparse() {
+            let mut slots = tiles.slots.lock().unwrap_or_else(|e| e.into_inner());
+            for (&buf_tile, &(p, t)) in buf_tiles.iter().zip(&new_locs) {
+                slots[buf_tile as usize] = 1 + p * ht + t;
+            }
+        }
+        kept_shadows.push(shadow);
+    }
+    map(queue, &scratch, &scratch_indices, None);
+    give_back(&old_tiles);
+    STATS[10].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    kept_shadows
 }
 
 fn heap_at(place: u32) -> Option<ID3D12Heap> {
@@ -296,13 +631,13 @@ fn heap_at(place: u32) -> Option<ID3D12Heap> {
 /// The tiles of one window.
 pub(crate) struct Tiles {
     /// Per tile of the buffer: 0 without memory, else 1 + place *
-    /// `HEAP_TILES` + tile.
     slots: Mutex<Vec<u32>>,
     /// The bytes of the tiles it holds.
     given: AtomicU64,
     /// Per tile: shaders may write it, so it has memory from the next
     /// submission on and keeps it.
     kept: Mutex<Vec<bool>>,
+    unmapped: Mutex<Vec<u8>>,
     /// Whether a tile of `kept` has no memory yet.
     wanting: AtomicBool,
     /// The buffer's bytes.
@@ -317,10 +652,12 @@ impl Tiles {
     pub(crate) fn new(bytes: u64) -> Tiles {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[8].fetch_add(bytes, Ordering::Relaxed);
+        let count = (bytes as usize).div_ceil(TILE);
         Tiles {
-            slots: Mutex::new(vec![0; (bytes as usize).div_ceil(TILE)]),
+            slots: Mutex::new(vec![0; count]),
             given: AtomicU64::new(0),
-            kept: Mutex::new(vec![false; (bytes as usize).div_ceil(TILE)]),
+            kept: Mutex::new(vec![false; count]),
+            unmapped: Mutex::new(vec![0; count]),
             wanting: AtomicBool::new(false),
             bytes: bytes as usize,
         }
@@ -358,8 +695,9 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
+        let ht = heap_tiles();
         let slots = self.slots.get_mut().unwrap_or_else(|e| e.into_inner());
-        let held: Vec<(u32, u32)> = slots.iter().filter(|&&s| s != 0).map(|&s| ((s - 1) / HEAP_TILES, (s - 1) % HEAP_TILES)).collect();
+        let held: Vec<(u32, u32)> = slots.iter().filter(|&&s| s != 0).map(|&s| ((s - 1) / ht, (s - 1) % ht)).collect();
         give_back(&held);
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(held.len() as u64 * TILE as u64, Ordering::Relaxed);
@@ -600,13 +938,14 @@ pub(crate) fn step<'a>(
         let began = std::time::Instant::now();
         sources.read.reserve(total);
         let to = sources.read.as_mut_ptr() as usize;
-        // Some megabytes to a piece of work.
-        const AT_A_TIME: usize = 2 << 20;
+        let fine = crate::toggled!("BLACKBEBE_SPARSE_FINE");
+        let at_a_time: usize = if fine { 256 << 10 } else { 2 << 20 };
+        let ranges_at_a_time: usize = if fine { 64 } else { usize::MAX };
         let mut work: Vec<(usize, usize)> = Vec::new();
         let (mut first, mut bytes) = (0, 0);
         for (i, r) in reads.iter().enumerate() {
             bytes += r.2;
-            if bytes >= AT_A_TIME {
+            if bytes >= at_a_time || (i + 1 - first) >= ranges_at_a_time {
                 work.push((first, i + 1));
                 (first, bytes) = (i + 1, 0);
             }
@@ -704,9 +1043,10 @@ pub(crate) fn step<'a>(
                 }
             }
             if !got.is_empty() {
+                let ht = heap_tiles();
                 map(queue, &shadow.buffer, &plan.give, Some(&got));
                 for (&tile, &(place, heap_tile)) in plan.give.iter().zip(&got) {
-                    slots[tile as usize] = 1 + place * HEAP_TILES + heap_tile;
+                    slots[tile as usize] = 1 + place * ht + heap_tile;
                 }
                 let bytes = got.len() as u64 * TILE as u64;
                 tiles.given.fetch_add(bytes, Ordering::Relaxed);
@@ -716,13 +1056,14 @@ pub(crate) fn step<'a>(
             }
         }
         if !plan.back.is_empty() {
+            let ht = heap_tiles();
             map(queue, &shadow.buffer, &plan.back, None);
             let held: Vec<(u32, u32)> = plan
                 .back
                 .iter()
                 .map(|&tile| {
                     let s = std::mem::take(&mut slots[tile as usize]) - 1;
-                    (s / HEAP_TILES, s % HEAP_TILES)
+                    (s / ht, s % ht)
                 })
                 .collect();
             give_back(&held);
@@ -801,7 +1142,7 @@ pub(crate) fn line() {
     }
     tracing::info!(
         "windows of title memory on the card tile by tile (BLACKBEBE_WINDOWS_SPARSE): {} alive, {} MB of windows, {} MB of tiles given to them now; since the start \
-         {} tiles given, {} taken back, {} mapping calls in {} ms; the pool's heaps {} MB; {} tiles had to wait for memory; {} MB of tiles shaders may \
+         {} tiles given, {} taken back, {} mapping calls in {} ms; the pool's heaps {} MB ({} tiles compacted, {} heaps freed); {} tiles had to wait for memory; {} MB of tiles shaders may \
          write (they keep their memory)",
         s[0],
         s[8] >> 20,
@@ -811,6 +1152,8 @@ pub(crate) fn line() {
         s[4],
         s[5] / 1000,
         s[6] >> 20,
+        s[10],
+        s[11],
         s[7],
         s[9] * TILE as u64 >> 20,
     );

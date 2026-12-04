@@ -18,7 +18,6 @@
 //! which only looks at its own DLL), and those of DLLs the title loads
 //! later; a Bink export looked up with `GetProcAddress` is not.
 //!
-//! It lives under `modules` in this tree.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

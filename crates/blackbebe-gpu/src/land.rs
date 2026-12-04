@@ -62,13 +62,6 @@ fn beside_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_LAND_BESIDE").is_none_or(|v| v != "0"))
 }
 
-/// Whether pieces an earlier fetch holds as they are now are left out
-/// ([`Had`]; `BLACKBEBE_LAND_SKIP=1`, off by default: counted either way).
-pub(crate) fn skip_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_LAND_SKIP").is_some_and(|v| v == "1"))
-}
-
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -108,14 +101,10 @@ pub(crate) mod stat {
     pub(crate) const BESIDE: usize = 19;
     pub(crate) const DIRECT: usize = 20;
     pub(crate) const MISSING: usize = 21;
-    /// Bytes asked for twice in a landing (fetched once); pieces and bytes
-    /// an earlier fetch held already.
     pub(crate) const TWICE: usize = 22;
-    pub(crate) const HAD: usize = 23;
-    pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
-    pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    pub(crate) const JOBS: usize = 23;
+    pub(crate) const COUNT: usize = 24;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -175,8 +164,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
          {:.1} MB in blocks of 32 bytes with one, {:.2} MB put as dwords; {:.0} pieces through a view of ours \
-         (BLACKBEBE_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB; \
-         held already by an earlier fetch {:.0} pieces {:.1} MB (BLACKBEBE_LAND_SKIP={})",
+         (BLACKBEBE_LAND_BESIDE={}), {:.0} through the title's; {:.0} pages not there; asked for twice in a landing {:.1} MB",
         s[stat::PIECES],
         s[stat::NEW_PIECES],
         s[stat::PAGES],
@@ -189,9 +177,6 @@ pub(crate) fn log(frames: f64) {
         s[stat::DIRECT],
         s[stat::MISSING],
         mb(s[stat::TWICE]),
-        s[stat::HAD],
-        mb(s[stat::HAD_BYTES]),
-        u8::from(skip_on()),
     );
 }
 
@@ -411,51 +396,6 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
         out.push(from..pieces.len());
     }
     out
-}
-
-/// What earlier fetches brought, for as long as a flight they ran behind
-/// has not landed: per fetch, the value the host's fence had been given
-/// behind the last flight sent before it, and by copy (its number) and
-/// piece the offsets it brought.
-///
-/// A fetch on the drawing queue runs behind everything sent before it, so
-/// it brings what those flights' shaders wrote too, and the merge of it put
-/// that into title memory. Their own landings flag the same pieces and
-/// fetched them again, to find every byte merged. A piece that a fetch held
-/// whole, behind the flight that flags it, has nothing more of that flight.
-/// (Bytes left out of that merge, the title's that went up behind the
-/// fetch, went up behind that flight too, and stand over what it wrote.)
-#[derive(Default)]
-pub(crate) struct Had(Vec<(u64, std::collections::HashMap<(u64, usize), (usize, usize)>)>);
-
-impl Had {
-    /// Flights from the one behind which `fence` is signalled on are landed
-    /// next: what is of no use to them is dropped.
-    pub(crate) fn landing(&mut self, fence: u64) {
-        self.0.retain(|had| had.0 >= fence);
-    }
-
-    /// A fetch that ran behind every flight up to `fence` brought (copy,
-    /// title address, bytes) `pieces`. They are merged before the next ask.
-    pub(crate) fn fetched(&mut self, fence: u64, pieces: impl Iterator<Item = Piece>) {
-        let mut all = std::collections::HashMap::new();
-        for (copy, at, len) in pieces {
-            // (Two parts of a block that do not touch: the longer one.)
-            let had = all.entry((copy, at / BLOCK)).or_insert((at, at + len));
-            if len > had.1 - had.0 {
-                *had = (at, at + len);
-            }
-        }
-        self.0.push((fence, all));
-    }
-
-    /// Whether a fetch behind the flight of `fence` brought all of the
-    /// piece.
-    pub(crate) fn holds(&self, fence: u64, (copy, at, len): Piece) -> bool {
-        self.0.iter().any(|(behind, all)| {
-            *behind >= fence && all.get(&(copy, at / BLOCK)).is_some_and(|had| had.0 <= at && at + len <= had.1)
-        })
-    }
 }
 
 /// Whether a piece is put through a view of ours while the runtime changes

@@ -659,7 +659,7 @@ fn sync_in_place() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SYNC_IN_PLACE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SYNC_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
 /// Of those mirrored, since the last frame line: no view, a view of an object,
@@ -714,7 +714,7 @@ fn sync_jobs() -> (usize, usize) {
         return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SYNC_FINE").is_some_and(|v| v != "0")) {
+    if *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SYNC_FINE").is_none_or(|v| v != "0")) {
         (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE)
     } else {
         (SYNC_PAGES, SYNC_AT_A_TIME)
@@ -891,6 +891,44 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    items: impl IntoIterator<Item = (usize, u32, u64, u32)>,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use windows::core::Interface;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut retired: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
+    let mut retired_raw: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut last_heap: (usize, Option<&host::HostHeap>) = (0, None);
+    for (heap, index, gpu, size) in items {
+        let host = if heap == last_heap.0 {
+            last_heap.1
+        } else {
+            let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            last_heap = (heap, found);
+            found
+        };
+        if let Some(host) = host
+            && let Some(old) = host.constant_at_retiring(index, buffer, gpu, size)
+        {
+            let raw = old.as_raw();
+            if !retired_raw.contains(&raw) {
+                retired_raw.push(raw);
+                retired.push(old);
+            }
+        }
+    }
+    drop(heaps);
+    if !retired.is_empty() {
+        crate::host::retire_resources(retired);
     }
 }
 

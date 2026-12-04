@@ -76,6 +76,7 @@ fn build() -> [u8; 32] {
             "BLACKBEBE_MESH_OUTPUT_STRICT",
             "BLACKBEBE_BVH_FENCES",
             "BLACKBEBE_BVH_BOUNDS",
+            "BLACKBEBE_RT_NATIVE_OPAQUE",
             "BLACKBEBE_THREAD_TICKET",
         ] {
             bytes.extend_from_slice(name.as_bytes());

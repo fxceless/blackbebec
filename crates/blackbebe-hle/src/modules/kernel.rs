@@ -434,6 +434,30 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    group_affinity: *const c_void,
+    previous_group_affinity: *mut c_void,
+) -> i32 {
+    static KEEP_MASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP_MASK.get_or_init(|| std::env::var_os("BLACKBEBE_UNLOCK_AFFINITY").is_some_and(|v| v == "0"));
+    if keep {
+        return host::set_thread_group_affinity(thread, group_affinity, previous_group_affinity);
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) && !group_affinity.is_null() {
+        let mask = unsafe { *(group_affinity as *const usize) };
+        tracing::info!(
+            mask = format_args!("{mask:#x}"),
+            "unlocked console SetThreadGroupAffinity mask for PC scheduler (BLACKBEBE_UNLOCK_AFFINITY=0: keep console mask)"
+        );
+    }
+    if !previous_group_affinity.is_null() {
+        let _ = host::get_thread_group_affinity(thread, previous_group_affinity);
+    }
+    1
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +466,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +494,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -496,6 +522,31 @@ mod host {
         fn crt_exit(code: i32) -> !;
         #[link_name = "abort"]
         fn crt_abort() -> !;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadGroupAffinity(
+            thread: *mut c_void,
+            group_affinity: *const c_void,
+            previous_group_affinity: *mut c_void,
+        ) -> i32;
+        fn GetThreadGroupAffinity(thread: *mut c_void, group_affinity: *mut c_void) -> i32;
+    }
+
+    pub(super) fn set_thread_group_affinity(
+        thread: *mut c_void,
+        group_affinity: *const c_void,
+        previous_group_affinity: *mut c_void,
+    ) -> i32 {
+        unsafe { SetThreadGroupAffinity(thread, group_affinity, previous_group_affinity) }
+    }
+
+    pub(super) fn get_thread_group_affinity(
+        thread: *mut c_void,
+        group_affinity: *mut c_void,
+    ) -> i32 {
+        unsafe { GetThreadGroupAffinity(thread, group_affinity) }
     }
 
     // SAFETY (every function): forwarding the title's own arguments to the
@@ -673,6 +724,14 @@ mod host {
     pub(super) fn report_unhandled(_: *const c_void) {}
 
     pub(super) fn note_title_output(_: &str) {}
+
+    pub(super) fn set_thread_group_affinity(_: *mut c_void, _: *const c_void, _: *mut c_void) -> i32 {
+        1
+    }
+
+    pub(super) fn get_thread_group_affinity(_: *mut c_void, _: *mut c_void) -> i32 {
+        0
+    }
 
     pub(super) fn callers() -> String {
         String::new()

@@ -435,7 +435,6 @@ fn title_builds_become_pc_structures_that_trace_exactly() {
     let xf: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 2., 0., 0., 1., 0.5];
     let (vb0, ib0, vb1, ib1, xfa) = (title.put(&va0), title.put(&ia0), title.put(&va1), title.put(&ia1), title.put(&xf));
     let r32g32b32 = DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
-    // geometry 0's 16-bit indices as the title passes them (R16_TYPELESS 53, run 149), built as R16_UINT.
     let geoms_a = [triangles(0x1 | 0x80, 0, 53, r32g32b32, 12, 8, ib0, vb0, 12), triangles(0x1, xfa, 42, r32g32b32, 6, 4, ib1, vb1, 16)];
     // BLAS B: one non-indexed quad at z = -1 (6 vertices), ALLOW_UPDATE.
     let vb_b_data = |z: f32| -> [f32; 18] { [0., 0., z, 1., 0., z, 1., 1., z, 0., 0., z, 1., 1., z, 0., 1., z] };
@@ -595,7 +594,6 @@ fn title_builds_become_pc_structures_that_trace_exactly() {
     println!("TLAS over the grown B: every odd instance hits grid triangle {} at T = 13", 2 * (25 * side + 75));
     println!("stats {:?}; resources waiting for gpu_done: {}", b.stats, b.retired_count());
     let free_before = b.pool_free_bytes();
-    // the per-frame release (rt.rs presented): sealed at frame 100, kept for 16 frames, then given
     // the queue's fence mark of that moment (a value not yet signalled: held), released once the fence reaches it.
     let held = b.retired_count();
     b.seal(100);
@@ -617,7 +615,6 @@ fn title_builds_become_pc_structures_that_trace_exactly() {
 }
 
 /// A large static BLAS (a grid of unit quads, R32 indices) built the way a title rehydrate hands it over: GPU
-/// time, PC structure size before and after compaction. Sizes the static world.
 #[test]
 fn large_blas_build_time_and_memory() {
     let Some(rig) = rig() else { return };
@@ -652,7 +649,6 @@ fn large_blas_build_time_and_memory() {
         let one: [[u32; 16]; 1] = [[1f32.to_bits(), 0, 0, 0, 0, 1f32.to_bits(), 0, 0, 0, 0, 1f32.to_bits(), 0, 0xFF << 24, 0, dest as u32, (dest >> 32) as u32]];
         let inst_va = title.put(&one);
         let post = [[post_va, 0]];
-        // The title's static BLAS flags: PREFER_FAST_TRACE | ALLOW_COMPACTION (unpacked ones).
         let batch = [batched(dest, 1, 0x4 | 0x2 | rtpc::CONSOLE_DEHYDRATE, 1, geoms.as_ptr() as u64, 0, &post)];
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let out = rig.run(|l| unsafe {
@@ -690,7 +686,6 @@ fn large_blas_build_time_and_memory() {
     }
 }
 
-/// the staging view of a title acceleration-structure SRV (descriptors.rs make_pending_srv) is the
 /// null acceleration-structure view, Location 0: the D3D12 debug layer accepts it (RT_DEBUG=1 prints its
 /// messages and fails on an error), and a PC structure's view made the way draw.rs accel_struct_view makes it.
 #[test]

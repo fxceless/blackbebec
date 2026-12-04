@@ -96,10 +96,17 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    let strict = *STRICT.get_or_init(|| std::env::var_os("BLACKBEBE_RESIDENCY_STRICT").is_some_and(|v| v == "1"));
+    let (enter_phys, exit_phys) = if !strict && commit >= 12 * GIB {
+        (1536 * MIB, 2560 * MIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        (3 * GIB, 5 * GIB)
+    };
+    if was {
+        physical < exit_phys || commit < 6 * GIB
+    } else {
+        physical <= enter_phys || commit <= 4 * GIB
     }
 }
 
@@ -180,7 +187,11 @@ mod tests {
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
         assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
+        assert!(next_pressure(false, 3 * GIB, 8 * GIB));
+        assert!(!next_pressure(false, 3 * GIB, 16 * GIB));
+        assert!(next_pressure(false, GIB, 16 * GIB));
+        assert!(next_pressure(true, 2 * GIB, 16 * GIB));
+        assert!(!next_pressure(true, 3 * GIB, 16 * GIB));
         assert!(next_pressure(true, 4 * GIB, 7 * GIB));
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));

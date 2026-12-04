@@ -9,7 +9,6 @@
 //! and bounded by a multiple of it.
 //!
 //! That a stand-in can be put there, and in which of the program's images,
-//! was found in an earlier build, which puts a constant there, shaded in creases from the
 //! scene's depth. The estimate here is worked out from the frame instead, so
 //! it follows the hour, the room and its lamps by itself: the light the
 //! visible surfaces send out (the title keeps it for its own screen traces:
@@ -669,7 +668,7 @@ pub(crate) fn note_miss(note: MissNote) {
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
     tracing::info!(
         "a stand-in for reflections (BLACKBEBE_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
-         {} frames, {} dispatches of the miss program followed (surfaces: {}), each by an estimate along \
+         {} frames, {} dispatches of the ray-miss pass followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before the screen-space resolve); {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),

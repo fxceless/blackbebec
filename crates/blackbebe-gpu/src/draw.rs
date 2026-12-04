@@ -358,6 +358,11 @@ fn write_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_WRITE_SKIP").is_none_or(|v| v != "0"))
 }
 
+fn root_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_ROOT_DEDUP").is_none_or(|v| v != "0"))
+}
+
 /// A run of indirect records clamped in one pass ([`windows`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
@@ -468,6 +473,7 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`BLACKBEBE_INDIRECT_BATCH=2`).
     wrote: bool,
+    wrote_draw: bool,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -538,6 +544,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    host_views: [Vec<(u32, u64)>; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -558,8 +565,6 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
-    /// See [`State::rebinds`].
-    rebinds: [u64; 2],
 }
 
 impl Drop for State {
@@ -1147,20 +1152,13 @@ macro_rules! once {
     }};
 }
 
-/// Sets root argument `slot`: whether that changed it.
-fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
+fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
-    let changed = roots[slot] != root;
     roots[slot] = root;
-    changed
 }
-
-/// [`State::rebinds`]'s counts: of root constants, of the rest.
-const CONSTANTS: usize = 0;
-const OTHERS: usize = 1;
 
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
@@ -1358,33 +1356,17 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        let was = std::mem::take(&mut self.heaps);
+        self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
-        self.rebound(OTHERS, was != self.heaps);
-    }
-
-    /// The title changed (`changed`) what the next draw or dispatch binds:
-    /// root constants ([`CONSTANTS`]) or the rest ([`OTHERS`]).
-    fn rebound(&mut self, what: usize, changed: bool) {
-        self.rebinds[what] += u64::from(changed);
-    }
-
-    /// The times the title changed what the next draw or dispatch binds:
-    /// root constants, and the rest (pipeline, heaps, tables, root views,
-    /// vertex and index buffers). Setting what is set changes nothing
-    /// ([`crate::indirect::merge`]).
-    pub(crate) fn rebinds(&self) -> [u64; 2] {
-        self.rebinds
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -1396,58 +1378,44 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        let changed = set(self.roots(compute), slot, Root::Table(handle));
-        self.rebound(OTHERS, changed);
+        set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
-        let changed = set(self.roots(compute), slot, Root::View(address));
-        self.rebound(OTHERS, changed);
+        set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
-        let mut changed = false;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            changed = set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(Vec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
             let end = offset as usize + values.len();
             if c.len() < end {
                 c.resize(end, 0);
-                changed = true;
             }
-            changed |= c[offset as usize..end] != *values;
             c[offset as usize..end].copy_from_slice(values);
         }
-        self.rebound(CONSTANTS, changed);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                changed |= *slot != *v;
                 *slot = *v;
             }
         }
-        self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        let mut changed = false;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
-        self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
-        self.index = index;
+        self.index = view.copied().unwrap_or_default();
     }
 
     /// Render targets and depth, set on the host list at once, unless it has
@@ -1952,6 +1920,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.host_views[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2045,7 +2014,9 @@ impl State {
                 for &(slot, param) in views {
                     if srv && slot == blackbebe_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
+                        if let Some(m) = &memory
+                            && !self.root_view_held(compute, param, m.directory)
+                        {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -2062,6 +2033,7 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
+                            Some(gpu) if self.root_view_held(compute, param, gpu) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2080,6 +2052,7 @@ impl State {
                         // descriptor tables only (already mirrored by `tables`),
                         // so bind the strides buffer without sweeping the heap.
                         match self.heap_strides(list) {
+                            Some(gpu) if self.root_view_held(compute, param, gpu) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2127,6 +2100,9 @@ impl State {
                             None,
                         ));
                     }
+                    if self.root_view_held(compute, param, gpu) {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -2170,6 +2146,24 @@ impl State {
         // twins hold what they lack from here on.
         list.twins_written();
         true
+    }
+
+    fn root_view_held(&mut self, compute: bool, param: u32, gpu: u64) -> bool {
+        if !root_dedup() {
+            return false;
+        }
+        let views = &mut self.host_views[usize::from(compute)];
+        match views.iter_mut().find(|(p, _)| *p == param) {
+            Some((_, held)) if *held == gpu => true,
+            Some((_, held)) => {
+                *held = gpu;
+                false
+            }
+            None => {
+                views.push((param, gpu));
+                false
+            }
+        }
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -5013,10 +5007,14 @@ impl State {
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let keep = *KEEP.get_or_init(|| std::env::var_os("BLACKBEBE_DRAW_KEEP_BATCH").is_none_or(|v| v != "0"));
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            match &mut self.batch {
+                Some(batch) if keep && batches() == 2 => batch.wrote_draw = true,
+                batch => *batch = None,
+            }
         }
     }
 
@@ -5028,7 +5026,7 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote || b.wrote_draw) {
             self.batch = None;
         }
     }
@@ -5052,9 +5050,8 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
-        // A draw after dispatches waits for them.
-        if kind != DISPATCH {
-            self.synced();
+        if kind != DISPATCH && self.batch.as_ref().is_some_and(|b| b.wrote) {
+            self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
@@ -5063,13 +5060,11 @@ impl State {
             return Some((b.scratch.clone(), at, SLOT, false));
         }
         self.batch = None;
-        // What is held back runs before the new batch's pass.
-        unsettle_indirect(list);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, wrote_draw: false });
         Some((scratch, at, SLOT, true))
     }
 
@@ -5204,9 +5199,7 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
-        // The scratch buffer, the record's offset there, the step to the
-        // next record there, and whether a clamp pass was recorded for it.
-        let (bounded, at, step, clamped) = match batch.or(hit) {
+        let (bounded, at, _, _) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
@@ -5236,8 +5229,6 @@ impl State {
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
-                // buffer at offset 0. What is held back runs before it.
-                unsettle_indirect(list);
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
@@ -5266,102 +5257,33 @@ impl State {
                 (bounded, 0, step, true)
             }
         };
-        // Joined to the run before it, or weighed for the frame line
-        // (`crate::indirect::merge`).
-        use crate::indirect::merge;
-        let call = merge::Call {
-            calls: list.title_calls(),
-            rebinds: self.rebinds(),
-            kind,
-            pipeline: p.pso.as_raw() as usize,
-            single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
-            clamped,
-            epoch: list.epoch(),
-            buffer: bounded.as_raw() as usize,
-            at,
-            step,
+        let ran = match kind {
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+            MESH => self.prepare_for(list, false, true),
+            DISPATCH => self.bind(list, p, true),
+            _ => false,
         };
-        let joining = merge::on();
-        let verdict;
-        let joined = {
-            let mut run = list.indirect_run();
-            verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
-            // One record more for the execution held back, recorded with a
-            // signature of the run's step; this one's binding would be the
-            // same as the run's.
-            let joined = verdict == merge::Verdict::Joins
-                && joining
-                && match run.as_mut() {
-                    Some((r, Some(held))) => match host_signature(kind, r.step) {
-                        Some(signature) => {
-                            held.signature = signature;
-                            r.join(&call, call.epoch);
-                            true
-                        }
-                        None => false,
-                    },
-                    _ => false,
-                };
-            if !joined {
-                // What is held back runs before this binding; a binding
-                // that fails halfway leaves the list as no run's.
-                list.record_held(&mut run);
-                if let Some((r, _)) = run.as_mut() {
-                    r.settled = false;
-                }
-            }
-            joined
+        if !ran {
+            why("prepare failed");
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH));
+        if kind == MESH {
+            self.mesh_scissor(list, true);
+        }
+        unsafe {
+            list.list.ExecuteIndirect(
+                &signature,
+                max,
+                &bounded,
+                at,
+                counter.as_ref().map(|(s, _)| &s.buffer),
+                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+            )
         };
-        merge::count(verdict, joined);
-        if !joined {
-            let ran = match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
-                DISPATCH => self.bind(list, p, true),
-                _ => false,
-            };
-            if !ran {
-                why("prepare failed");
-                return false;
-            }
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| {
-                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
-            });
-            let epoch = list.epoch();
-            if joining && call.single && !call.alone {
-                // Held back for the next ones to join.
-                *list.indirect_run() = Some((
-                    merge::Run::of(&call, epoch),
-                    Some(merge::Held { signature: signature.clone(), buffer: bounded.clone() }),
-                ));
-                list.hold_indirect();
-            } else {
-                if kind == MESH {
-                    self.mesh_scissor(list, true);
-                }
-                // SAFETY: an open list with everything set; the scratch buffer and
-                // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        &signature,
-                        max,
-                        &bounded,
-                        at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
-                };
-                if kind == MESH {
-                    self.mesh_scissor(list, false);
-                }
-                let mut run = list.indirect_run();
-                match run.as_mut() {
-                    Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
-                    _ => *run = Some((merge::Run::of(&call, epoch), None)),
-                }
-            }
+        if kind == MESH {
+            self.mesh_scissor(list, false);
         }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
@@ -5371,15 +5293,10 @@ impl State {
             self.drew(Some(p));
         }
         // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
-        // execution held back is recorded first. (Not after one joined to
-        // the run before: the tables noted are another program's.)
         if kind == DISPATCH
-            && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
-            unsettle_indirect(list);
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -5394,17 +5311,6 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
-    }
-}
-
-/// Before something is recorded into `list` for an indirect execution (a
-/// clamp pass, a binding): the execution held back is recorded first, and
-/// the list's run is no longer one the next execution can join without
-/// binding again ([`crate::indirect::merge`]).
-fn unsettle_indirect(list: &HostList) {
-    list.flush_indirect();
-    if let Some((run, _)) = list.indirect_run().as_mut() {
-        run.settled = false;
     }
 }
 

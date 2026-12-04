@@ -6,7 +6,6 @@
 //! in probe3 of 2026-11-30).
 //!
 //! Microsoft, "Uploading resources": reserved resources "can be mapped to a
-//! heap at a 64KB tile granularity with UpdateTileMappings". Microsoft's documentation,
 //! "Direct GPU access to the GPU page
 //! mappings via the Direct3D 12 tiled resources and page mapping extension
 //! APIs": the console's own model for memory mapped 64 KiB at a time.
@@ -639,5 +638,246 @@ fn a_draw_takes_vertices_indices_and_constants_from_it() {
         assert_eq!(right, pixels.len(), "the draw read its vertices, indices and constants from the tile");
         assert_eq!(drawn, 0, "nothing is drawn from a tile without memory");
         assert!(!validated || said.iter().all(|m| m.0 > D3D12_MESSAGE_SEVERITY_ERROR.0), "the validation layer objects");
+    }
+}
+
+fn validated_device() -> Option<(ID3D12Device, bool, Option<ID3D12InfoQueue>)> {
+    use windows::core::Interface;
+    let mut layer: Option<ID3D12Debug> = None;
+    let validated = unsafe { D3D12GetDebugInterface(&mut layer) }.is_ok() && layer.is_some();
+    if let Some(layer) = &layer {
+        unsafe { layer.EnableDebugLayer() };
+    }
+    let (device, _) = card()?;
+    let info: Option<ID3D12InfoQueue> = device.cast().ok();
+    Some((device, validated, info))
+}
+
+#[test]
+#[ignore]
+fn sparse_tile_compaction_preserves_bytes_with_zero_debug_errors() {
+    let Some((device, validated, info)) = validated_device() else {
+        println!("no card");
+        return;
+    };
+    let mut rig = Rig::new(&device).expect("a queue");
+    unsafe {
+        let victim = heap(&device, 4 * MIB).expect("victim heap");
+        let dst = heap(&device, 4 * MIB).expect("dst heap");
+        let buf = reserved(&device, 4 * MIB).expect("reserved buf");
+        let scratch = reserved(&device, 4 * MIB).expect("reserved scratch");
+        give(rig.queue(), &buf, 3, 1, Some((&victim, 0)));
+        let pattern: Vec<u8> = (0..TILE as usize).map(|i| ((i * 73 + 19) ^ (i >> 8)) as u8).collect();
+        let up = {
+            let mut d = desc(TILE);
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let mut r: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &d,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut r,
+                )
+                .expect("upload");
+            let r = r.unwrap();
+            let mut p = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut p)).expect("map");
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), p.cast(), pattern.len());
+            r.Unmap(0, None);
+            r
+        };
+        let rb = {
+            let mut d = desc(TILE);
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let mut r: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &d,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut r,
+                )
+                .expect("readback");
+            r.unwrap()
+        };
+        rig.run(|list| {
+            list.CopyBufferRegion(&buf, 3 * TILE, &up, 0, TILE);
+        })
+        .expect("seed");
+        give(rig.queue(), &scratch, 0, 1, Some((&dst, 5)));
+        rig.run(|list| {
+            list.CopyBufferRegion(&scratch, 0, &buf, 3 * TILE, TILE);
+        })
+        .expect("compact copy");
+        give(rig.queue(), &buf, 3, 1, Some((&dst, 5)));
+        give(rig.queue(), &scratch, 0, 1, None);
+        drop(victim);
+        rig.run(|list| {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }]);
+            list.CopyBufferRegion(&rb, 0, &buf, 3 * TILE, TILE);
+        })
+        .expect("readback");
+        let mut p = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut p)).expect("map rb");
+        let got = std::slice::from_raw_parts(p.cast::<u8>(), pattern.len()).to_vec();
+        rb.Unmap(0, None);
+        let said = info.as_ref().map(messages).unwrap_or_default();
+        for (sev, text) in &said {
+            println!("  [{sev}] {text}");
+        }
+        assert_eq!(got, pattern, "compacted tile bytes must match bit-for-bit");
+        assert!(device.GetDeviceRemovedReason().is_ok(), "device must not be removed");
+        assert!(!validated || said.iter().all(|m| m.0 > D3D12_MESSAGE_SEVERITY_ERROR.0), "validation layer errors");
+        println!("sparse tile compaction verified: 65,536/65,536 bytes exact, 0 validation errors");
+    }
+}
+
+#[test]
+#[ignore]
+fn rt_static_blas_compacts_with_zero_debug_errors() {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+    let Some((device, validated, info)) = validated_device() else {
+        println!("no card");
+        return;
+    };
+    let dev5: ID3D12Device5 = device.cast().expect("ID3D12Device5");
+    let mut rig = Rig::new(&device).expect("a queue");
+    unsafe {
+        let tris = 1024u32;
+        let verts = tris * 3;
+        let vb_bytes = u64::from(verts) * 12;
+        let vb = {
+            let mut d = desc(vb_bytes.next_multiple_of(256));
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let mut r: Option<ID3D12Resource> = None;
+            dev5.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut r,
+            )
+            .expect("vb");
+            let r = r.unwrap();
+            let mut p = std::ptr::null_mut();
+            r.Map(0, None, Some(&mut p)).expect("map vb");
+            let f = std::slice::from_raw_parts_mut(p.cast::<f32>(), (verts * 3) as usize);
+            for t in 0..tris as usize {
+                let x = (t % 32) as f32;
+                let y = (t / 32) as f32;
+                let base = t * 9;
+                f[base..base + 9].copy_from_slice(&[x, y, 0.0, x + 0.5, y, 0.0, x, y + 0.5, 0.1]);
+            }
+            r.Unmap(0, None);
+            r
+        };
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_UNKNOWN,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 0,
+                    VertexCount: verts,
+                    IndexBuffer: 0,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb.GetGPUVirtualAddress(), StrideInBytes: 12 },
+                },
+            },
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
+                    | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0,
+            ),
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
+        };
+        let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        dev5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut pre);
+        let mk = |bytes: u64, heap_ty: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let mut d = desc(bytes.max(256).next_multiple_of(256));
+            d.Flags = flags;
+            let mut r: Option<ID3D12Resource> = None;
+            dev5.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r)
+                .expect("buf");
+            r.unwrap()
+        };
+        let src_as = mk(pre.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        let scratch = mk(pre.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let pb_uav = mk(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let pb_rb = mk(256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        rig.run(|list| {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().expect("list4");
+            let pb = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: pb_uav.GetGPUVirtualAddress(),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            }];
+            list4.BuildRaytracingAccelerationStructure(
+                &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: src_as.GetGPUVirtualAddress(),
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                },
+                Some(&pb),
+            );
+            list.ResourceBarrier(&[
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+                },
+                transition(&pb_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyBufferRegion(&pb_rb, 0, &pb_uav, 0, 16);
+        })
+        .expect("build blas");
+        let mut p = std::ptr::null_mut();
+        pb_rb.Map(0, None, Some(&mut p)).expect("map pb");
+        let compacted = (p as *const u64).read_unaligned();
+        pb_rb.Unmap(0, None);
+        println!(
+            "RT BLAS compaction on 1024 tris: prebuild={} bytes -> compacted={} bytes ({:.1}% saved)",
+            pre.ResultDataMaxSizeInBytes,
+            compacted,
+            100.0 * (1.0 - compacted as f64 / pre.ResultDataMaxSizeInBytes as f64)
+        );
+        assert!(compacted > 0 && compacted <= pre.ResultDataMaxSizeInBytes);
+        let dst_as = mk(compacted, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        rig.run(|list| {
+            let list4: ID3D12GraphicsCommandList4 = list.cast().expect("list4");
+            list4.CopyRaytracingAccelerationStructure(
+                dst_as.GetGPUVirtualAddress(),
+                src_as.GetGPUVirtualAddress(),
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        })
+        .expect("compact copy");
+        let said = info.as_ref().map(messages).unwrap_or_default();
+        for (sev, text) in &said {
+            println!("  [{sev}] {text}");
+        }
+        assert!(device.GetDeviceRemovedReason().is_ok(), "device must not be removed");
+        assert!(!validated || said.iter().all(|m| m.0 > D3D12_MESSAGE_SEVERITY_ERROR.0), "validation layer errors");
     }
 }

@@ -127,22 +127,6 @@ fn ordered_pieces_hold_the_same_bytes() {
     }
 }
 
-/// A piece is left out only if a fetch behind its own flight, or behind a
-/// later one, brought all of it, and is forgotten when that flight is done.
-#[test]
-fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
-    let mut had = Had::default();
-    had.fetched(7, [(1, BLOCK, BLOCK), (2, 0x100, 0x200)].into_iter());
-    assert!(had.holds(6, (1, BLOCK, BLOCK)) && had.holds(7, (1, BLOCK + 64, 128)));
-    assert!(!had.holds(8, (1, BLOCK, BLOCK)), "the fetch ran ahead of flight 8");
-    assert!(!had.holds(7, (3, BLOCK, BLOCK)) && !had.holds(7, (1, 0, 64)));
-    assert!(had.holds(7, (2, 0x100, 0x200)) && !had.holds(7, (2, 0x100, 0x204)) && !had.holds(7, (2, 0xfc, 8)));
-    had.landing(7);
-    assert!(had.holds(7, (1, BLOCK, BLOCK)));
-    had.landing(8);
-    assert!(had.0.is_empty());
-}
-
 /// A piece landed through either address holds what the merge of one thread
 /// and one pass ([`crate::safecopy::merge`]) is to leave, with parts left
 /// out, wherever it begins and ends.

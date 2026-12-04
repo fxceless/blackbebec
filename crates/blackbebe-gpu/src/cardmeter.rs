@@ -32,9 +32,6 @@
 //! moment: a drive then holds tables from when the card was fast and from
 //! when it was slow.
 //!
-//! What a pair costs: two timestamp queries and a resolve of sixteen bytes
-//! in the list. They wait for nothing and change no command of the
-//! title's.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -66,6 +63,8 @@ const PAIRS: u32 = 131_072;
 const AFTER: Duration = Duration::from_millis(1000);
 /// A table this often.
 const TABLE: Duration = Duration::from_secs(10);
+const BLOCK: u32 = 32;
+const KEPT: Duration = Duration::from_millis(3000);
 
 /// A pair being recorded: its place in the ring, or none.
 #[derive(Clone, Copy)]
@@ -90,6 +89,8 @@ struct Meter {
     /// Ticks a second of the queue's clock.
     frequency: u64,
     next: u32,
+    handed: VecDeque<(u32, Instant)>,
+    lists: HashMap<usize, Vec<(u32, u32)>>,
     /// Pairs recorded and not read yet: place, kind, when recorded.
     pending: VecDeque<(u32, Kind, Instant)>,
     /// The pipeline of a pair, by place, until the pair is read.
@@ -122,10 +123,9 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_CARD_METER").is_none_or(|v| v != "0"))
 }
 
-/// One frame in so many is timed (`BLACKBEBE_CARD_METER_EVERY`, 1 to 64; 4).
 fn every() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("BLACKBEBE_CARD_METER_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(4, |n| n.clamp(1, 64)))
+    *N.get_or_init(|| std::env::var("BLACKBEBE_CARD_METER_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(32, |n| n.clamp(1, 64)))
 }
 
 fn make() -> Option<Meter> {
@@ -166,6 +166,8 @@ fn make() -> Option<Meter> {
             mapped: mapped as usize,
             frequency,
             next: 0,
+            handed: VecDeque::new(),
+            lists: HashMap::new(),
             pending: VecDeque::new(),
             names: HashMap::new(),
             seen: vec![(0, 0); PAIRS as usize],
@@ -225,6 +227,20 @@ fn read(m: &mut Meter) {
     }
 }
 
+static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn fresh(list: &ID3D12GraphicsCommandList) {
+    if HOLDING.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(m)) = meter.as_mut()
+        && m.lists.remove(&(windows::core::Interface::as_raw(list) as usize)).is_some()
+    {
+        HOLDING.store(m.lists.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A stretch of `kind` begins here on `list`: the first timestamp of a
 /// pair, in a frame that is timed.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
@@ -245,21 +261,46 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
         // (Once a timed frame: what the last ones left.)
         read(m);
     }
-    // The ring must not come round to pairs that were not read yet.
-    if m.pending.len() as u32 >= PAIRS - 64 {
+    let now = Instant::now();
+    let Some(pair) = take_pair(m, windows::core::Interface::as_raw(list) as usize, now) else {
         m.full += 1;
         return Span::NONE;
-    }
-    let pair = m.next;
-    m.next = (m.next + 1) % PAIRS;
-    m.pending.push_back((pair, kind, Instant::now()));
+    };
+    HOLDING.store(m.lists.len(), std::sync::atomic::Ordering::Relaxed);
+    m.pending.push_back((pair, kind, now));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
 }
 
-/// The stretch ends here: the pair's second timestamp, and both go to the
-/// read-back buffer when the card has run the list.
+fn take_pair(m: &mut Meter, key: usize, now: Instant) -> Option<u32> {
+    if m.pending.len() as u32 >= PAIRS - 64 {
+        return None;
+    }
+    if let Some((start, used)) = m.lists.get_mut(&key).and_then(|blocks| blocks.last_mut())
+        && *used < BLOCK
+    {
+        *used += 1;
+        return Some(*start + *used - 1);
+    }
+    let start = next_block(m.next, &mut m.handed, now)?;
+    m.next = (start + BLOCK) % PAIRS;
+    m.handed.push_back((start, now));
+    m.lists.entry(key).or_default().push((start, 1));
+    Some(start)
+}
+
+fn next_block(next: u32, handed: &mut VecDeque<(u32, Instant)>, now: Instant) -> Option<u32> {
+    while handed.front().is_some_and(|&(_, at)| now.duration_since(at) >= KEPT) {
+        handed.pop_front();
+    }
+    let start = if next + BLOCK > PAIRS { 0 } else { next };
+    match handed.front() {
+        Some(&(oldest, _)) if (oldest + PAIRS - start) % PAIRS < BLOCK => None,
+        _ => Some(start),
+    }
+}
+
 pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     if span.0 == u32::MAX {
         return;
@@ -268,11 +309,23 @@ pub(crate) fn end(list: &ID3D12GraphicsCommandList, span: Span) {
     let Some(Some(m)) = meter.as_ref() else {
         return;
     };
-    // SAFETY: an open list, our heap and our read-back buffer, the pair's
-    // own sixteen bytes of it.
-    unsafe {
-        list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1);
-        list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2, 2, &m.back, u64::from(span.0) * 16);
+    unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, span.0 * 2 + 1) };
+}
+
+pub(crate) fn flush(list: &ID3D12GraphicsCommandList) {
+    if !on() || HOLDING.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    let Some(blocks) = m.lists.remove(&(windows::core::Interface::as_raw(list) as usize)) else {
+        return;
+    };
+    HOLDING.store(m.lists.len(), std::sync::atomic::Ordering::Relaxed);
+    for (start, used) in blocks {
+        unsafe { list.ResolveQueryData(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, start * 2, used * 2, &m.back, u64::from(start) * 16) };
     }
 }
 
@@ -358,5 +411,171 @@ mod tests {
         assert_eq!(micros(1, 2, 0), 0);
         // A stale second stamp from the ring's last round cannot add hours.
         assert_eq!(micros(1, u64::MAX, 1), 10_000_000);
+    }
+
+    #[test]
+    fn blocks_follow_one_another_and_never_come_round_onto_one_still_kept() {
+        let t0 = Instant::now();
+        let mut handed = VecDeque::new();
+        assert_eq!(next_block(0, &mut handed, t0), Some(0));
+        handed.push_back((0, t0));
+        assert_eq!(next_block(BLOCK, &mut handed, t0), Some(BLOCK));
+        handed.push_back((BLOCK, t0));
+        let mut next = 2 * BLOCK;
+        while next != 0 {
+            assert_eq!(next_block(next, &mut handed, t0), Some(next));
+            handed.push_back((next, t0));
+            next = (next + BLOCK) % PAIRS;
+        }
+        assert_eq!(handed.len() as u32, PAIRS / BLOCK);
+        assert_eq!(next_block(0, &mut handed, t0), None);
+        let later = t0 + KEPT;
+        assert_eq!(next_block(0, &mut handed, later), Some(0));
+        assert!(handed.is_empty());
+        assert_eq!(next_block(PAIRS - BLOCK + 1, &mut handed, later), Some(0));
+    }
+
+    #[test]
+    fn a_list_takes_its_pairs_as_neighbours() {
+        let t0 = Instant::now();
+        let mut handed = VecDeque::new();
+        let mut lists: HashMap<usize, Vec<(u32, u32)>> = HashMap::new();
+        let mut next = 0;
+        let mut take = |key: usize| -> u32 {
+            if let Some((start, used)) = lists.get_mut(&key).and_then(|b| b.last_mut())
+                && *used < BLOCK
+            {
+                *used += 1;
+                return *start + *used - 1;
+            }
+            let start = next_block(next, &mut handed, t0).unwrap();
+            next = (start + BLOCK) % PAIRS;
+            handed.push_back((start, t0));
+            lists.entry(key).or_default().push((start, 1));
+            start
+        };
+        let mut of = [Vec::new(), Vec::new()];
+        for i in 0..(3 * BLOCK as usize) {
+            of[i % 2].push(take(i % 2));
+        }
+        assert_eq!(of[0][..BLOCK as usize], (0..BLOCK).collect::<Vec<_>>());
+        assert_eq!(of[1][..BLOCK as usize], (BLOCK..2 * BLOCK).collect::<Vec<_>>());
+        assert_eq!(of[0][BLOCK as usize], 2 * BLOCK);
+        assert_eq!(of[1][BLOCK as usize], 3 * BLOCK);
+        assert_eq!(lists[&0], vec![(0, BLOCK), (2 * BLOCK, BLOCK / 2)]);
+        assert_eq!(lists[&1], vec![(BLOCK, BLOCK), (3 * BLOCK, BLOCK / 2)]);
+    }
+
+    #[test]
+    #[ignore = "wants the card"]
+    fn meter_probe() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        unsafe {
+            let mut layer: Option<ID3D12Debug> = None;
+            let checked = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+            if let Some(l) = &layer {
+                l.EnableDebugLayer();
+            }
+            let factory: IDXGIFactory6 = CreateDXGIFactory1().expect("a factory");
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).expect("the card");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).expect("a queue");
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
+            const HELD: u32 = 4 * BLOCK;
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: HELD * 2, NodeMask: 0 }, &mut heap)
+                .expect("a query heap");
+            let heap = heap.expect("a query heap");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(HELD) * 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut back: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .expect("a read-back buffer");
+            let back = back.expect("a read-back buffer");
+            let blocks = [(BLOCK, BLOCK), (3 * BLOCK, 5)];
+            for i in 0..BLOCK {
+                for &(start, used) in &blocks {
+                    if i < used {
+                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, (start + i) * 2);
+                        list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, (start + i) * 2 + 1);
+                    }
+                }
+            }
+            for &(start, used) in &blocks {
+                list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, start * 2, used * 2, &back, u64::from(start) * 16);
+            }
+            list.Close().expect("the list closes");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("a signal");
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("the card ran the list");
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("the read-back buffer maps");
+            let at = |pair: u32| {
+                let p = (mapped as *const u64).add(pair as usize * 2);
+                (p.read_volatile(), p.add(1).read_volatile())
+            };
+            let frequency = queue.GetTimestampFrequency().expect("a clock");
+            let mut last = 0;
+            for &(start, used) in &blocks {
+                for i in 0..used {
+                    let (a, b) = at(start + i);
+                    assert!(a != 0 && b >= a, "pair {i} of the block at {start}: stamps {a} and {b}");
+                    last = last.max(b);
+                }
+                for i in used..BLOCK {
+                    assert_eq!(at(start + i), (0, 0), "an unused place of the block at {start} was written");
+                }
+            }
+            assert_eq!((at(0), at(2 * BLOCK)), ((0, 0), (0, 0)));
+            let mut errors = 0;
+            if let Ok(info) = device.cast::<ID3D12InfoQueue>() {
+                for i in 0..info.GetNumStoredMessages() {
+                    let mut len = 0;
+                    let _ = info.GetMessage(i, None, &mut len);
+                    let mut bytes = vec![0u8; len];
+                    let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if info.GetMessage(i, Some(message), &mut len).is_ok() {
+                        let m = &*message;
+                        let text = String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1)));
+                        if m.Severity == D3D12_MESSAGE_SEVERITY_ERROR || m.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                            errors += 1;
+                        }
+                        println!("debug layer ({:?}): {text}", m.Severity);
+                    }
+                }
+            }
+            device.GetDeviceRemovedReason().expect("the device stands");
+            println!(
+                "{} pairs in two blocks, two resolves at the list's end; the clock ticks {frequency} a second, last stamp {last}; Direct3D's debug layer {}; errors {errors}",
+                blocks.iter().map(|b| b.1).sum::<u32>(),
+                if checked { "ON" } else { "not on this PC (not checked by it)" }
+            );
+            assert_eq!(errors, 0, "the debug layer reports errors");
+        }
     }
 }

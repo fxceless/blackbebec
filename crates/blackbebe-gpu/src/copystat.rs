@@ -895,6 +895,17 @@ fn log_memory() {
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
+    let totals = crate::book::totals();
+    if !totals.is_empty() {
+        let (n, bytes, steps) = totals.iter().fold((0, 0, 0), |a, t| (a.0 + t.1, a.1 + t.2, a.2 + t.3));
+        tracing::info!(
+            "memory, the book by name: {n} objects of {} kinds, {:.0} MB as asked for, {:.0} MB in whole steps of 64 KiB; the largest follow (objects, MB asked, MB in steps): {}",
+            totals.len(),
+            mb(bytes),
+            mb(steps),
+            totals.iter().take(32).map(|(k, n, b, s)| format!("{k}: {n}, {:.1}, {:.1}", mb(*b), mb(*s))).collect::<Vec<_>>().join(" | ")
+        );
+    }
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
     tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \

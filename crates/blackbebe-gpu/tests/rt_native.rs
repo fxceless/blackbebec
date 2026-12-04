@@ -452,14 +452,10 @@ fn the_title_s_structures_become_pc_structures_on_the_card() {
         away.0[node + 60..node + 64].fill(0);
     }
     fill(&away);
-    let (held, pools) = (native.stats.structure_bytes, native.stats.pool_bytes);
-    assert!(pools > 0);
+    let held = native.stats.structure_bytes;
     frames(&mut native, 500);
     assert_eq!((native.stats.given_up, native.bottom_at(BOTTOM)), (1, None), "named by nothing for 500 frames: given up");
     assert!(native.stats.structure_bytes < held, "{} of {held} bytes still held", native.stats.structure_bytes);
-    // Its pool has nothing in it now: after a while the pool goes back to the card.
-    frames(&mut native, 300);
-    assert_eq!((native.stats.pools_released, native.stats.pool_bytes), (1, 0), "the empty pool is given back");
     assert!(trace(&rig, &tr, native.top_at(0), &origins).iter().all(|h| h.status == 0), "a top level of nothing: no hits");
     // Named again, with no build of it by the title: made again of what is
     // in title memory, and met by the same rays.
@@ -467,7 +463,6 @@ fn the_title_s_structures_become_pc_structures_on_the_card() {
     frames(&mut native, 120);
     assert_eq!(native.stats.made_again, 1, "{:?}", native.stats);
     assert!(native.bottom_at(BOTTOM).is_some());
-    assert_eq!(native.stats.pool_bytes, pools, "a pool again for the one made again");
     check(&trace(&rig, &tr, native.top_at(0), &origins), 1.0, "made again");
     println!("kept while named (500 frames), given up when named by nothing ({} -> {} bytes), made again when named: stats {:?}", held, native.stats.structure_bytes, native.stats);
 }

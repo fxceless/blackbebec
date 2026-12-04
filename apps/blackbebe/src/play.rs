@@ -48,16 +48,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("BLACKBEBE_CARD_REHASH_RUNS", "1"),
     ("BLACKBEBE_JOIN_COPIES", "1"),
     ("BLACKBEBE_CARD_STEPS", "2"),
-    ("BLACKBEBE_CARD_AWAKE", "1"),
+    ("BLACKBEBE_PLACED_ORDER", "1"),
+    ("BLACKBEBE_CARD_AWAKE", "0"),
     ("BLACKBEBE_CARD_BUFFERS_MIN_KB", "64"),
     ("BLACKBEBE_INDIRECT_WINDOW", "1"),
     ("BLACKBEBE_INDIRECT_BATCH", "2"),
     ("BLACKBEBE_UPLOAD_AHEAD", "1"),
     ("BLACKBEBE_SHOW_AFTER", "1"),
     ("BLACKBEBE_MAP_THREADS", "1"),
-    // Shader writes into big write-combined copies stay on the card
     ("BLACKBEBE_WC_NO_BACK", "1"),
-    ("BLACKBEBE_WC_NO_BACK_MIN_KB", "1024"),
+    ("BLACKBEBE_WC_NO_BACK_MIN_KB", "64"),
     // The title's page-mapping copies kept without Windows views
     ("BLACKBEBE_SOFT_VIEWS", "copies"),
     // Textures
@@ -69,7 +69,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("BLACKBEBE_LEVELS_ON_DEMAND", "0"),
     ("BLACKBEBE_PRELUDE_UPLOADS", "1"),
     ("BLACKBEBE_SHOW_NEW_LATER", "1"),
-    // Small textures lie at multiples of 4 KiB in their block, not one to a 64 KiB place. Microsoft's documentation
     //: textures "without render-target nor depth-stencil flags may
     // be created with 4KB Alignment" when the most detailed level is 16 tiles or less. It was off
     // here since two device losses of 2026-11-25 whose cause was never proven; on this card, with no

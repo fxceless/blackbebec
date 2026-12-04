@@ -90,6 +90,47 @@ fn with<T>(f: impl FnOnce(&mut Book) -> T) -> T {
     f(BOOK.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Book::default))
 }
 
+fn kind(what: &str) -> String {
+    let mut out = String::with_capacity(what.len());
+    let mut chars = what.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '0' && chars.peek() == Some(&'x') {
+            chars.next();
+            while chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                chars.next();
+            }
+            out.push('#');
+        } else if c.is_ascii_digit() {
+            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                chars.next();
+            }
+            out.push('#');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) fn totals() -> Vec<(String, u64, u64, u64)> {
+    if !on() {
+        return Vec::new();
+    }
+    const STEP: u64 = 64 << 10;
+    let mut by: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    with(|b| {
+        for e in b.live.values() {
+            let t = by.entry(kind(&e.what)).or_default();
+            t.0 += 1;
+            t.1 += e.size;
+            t.2 += e.size.next_multiple_of(STEP);
+        }
+    });
+    let mut out: Vec<(String, u64, u64, u64)> = by.into_iter().map(|(k, (n, bytes, steps))| (k, n, bytes, steps)).collect();
+    out.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 impl Book {
     fn add(&mut self, object: usize, start: u64, size: u64, what: String, now: u64) -> u64 {
         self.next += 1;
@@ -675,6 +716,33 @@ pub(crate) fn at_loss(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_grouped_by_kind_and_counted_in_steps() {
+        assert_eq!(kind("title buffer 0xd1f372bd0+0x800 on the card"), "title buffer #+# on the card");
+        assert_eq!(kind("indirect arguments 0x10000"), "indirect arguments #");
+        assert_eq!(kind("indirect budget"), "indirect budget");
+        assert_eq!(kind("a block of textures"), "a block of textures");
+        assert_eq!(kind("level 3 of 12"), "level # of #");
+        FORCED.store(true, Ordering::Relaxed);
+        let before: u64 = totals().iter().filter(|t| t.0 == "probe kind # of the test").map(|t| t.1).sum();
+        let ids: Vec<u64> = with(|b| {
+            vec![
+                b.add(0x7001, 0x7000_0000_0000, 256, "probe kind 1 of the test".into(), 1),
+                b.add(0x7002, 0x7000_0001_0000, 48, "probe kind 22 of the test".into(), 1),
+                b.add(0x7003, 0x7000_0002_0000, 70_000, "probe kind 0x33 of the test".into(), 1),
+            ]
+        });
+        let t = totals().into_iter().find(|t| t.0 == "probe kind # of the test").expect("the kind");
+        assert_eq!(t.1 - before, 3);
+        assert!(t.2 >= 256 + 48 + 70_000);
+        assert!(t.3 >= 4 * (64 << 10));
+        with(|b| {
+            for id in ids {
+                b.live.remove(&id);
+            }
+        });
+    }
 
     /// The two descriptors of the card that were read (a texture of 64x64 and
     /// one of 2048x2048, RX 7900 XTX) and a raw buffer's.

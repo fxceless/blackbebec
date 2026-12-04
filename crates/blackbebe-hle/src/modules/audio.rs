@@ -691,6 +691,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("blackbebe XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -700,6 +701,15 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+fn raise_decoder() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if std::env::var_os("BLACKBEBE_XMA_PRIORITY").is_some_and(|v| v == "0") {
+        return;
+    }
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+    tracing::info!(set, "the XMA decoding thread runs above normal priority (BLACKBEBE_XMA_PRIORITY=0: normal)");
 }
 
 /// Runs an XMA command; false for one this does not know.

@@ -56,8 +56,6 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
-mod port;
-#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -78,6 +76,8 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+pub mod bvh_builder;
 /// The PC's ray-tracing structures for the title's, made on the card.
 #[cfg(windows)]
 pub mod rt;
@@ -162,5 +162,5 @@ pub use wsmap::{title_heap_changed, title_memory_released, title_memory_reserved
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    title_memory_written, kernel_will_write, use_lazy_views, use_soft_views,
 };

@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -53,6 +53,7 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    has_pending: AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -118,7 +119,7 @@ struct Card {
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: Mutex<Option<HashSlice>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -163,7 +164,6 @@ struct Card {
 /// own sends take those bytes (`crate::host::send`): after that nothing
 /// reads them. They are title memory's bytes a second time in the PC's
 /// memory: 3,039 to 3,227 MB of them in run mem3. The console has them once
-/// (one address space for the CPU and the GPU). On a PC the default heap is "typically populated through
 /// resources in upload heaps", and nothing there keeps a second copy.
 ///
 /// Measured on this PC's card with no title (`crate::twin_probe`):
@@ -430,8 +430,157 @@ fn card_limits() -> (u64, u64) {
     })
 }
 
-/// Bytes alive of copies' card sides, and of their "before" twins.
-static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CARD_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn card_befores() -> u64 {
+    CARD_BYTES[2].load(Ordering::Relaxed)
+}
+
+pub(crate) fn hash_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_HASH_POOL").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn hash_pool_bytes() -> u64 {
+    HASH_POOL_BYTES.load(Ordering::Relaxed)
+}
+
+const HASH_SLAB_BYTES: u64 = 4 << 20;
+const HASH_SLICE_ALIGN: u64 = 256;
+
+static HASH_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct HashSlab {
+    buf: ID3D12Resource,
+    va: u64,
+    free: crate::rtpc::Ranges,
+}
+
+unsafe impl Send for HashSlab {}
+
+struct HashPoolState {
+    slabs: Vec<Option<HashSlab>>,
+    resting: std::collections::VecDeque<(u64, usize, u64, u64)>,
+}
+
+impl HashPoolState {
+    const fn new() -> Self {
+        HashPoolState { slabs: Vec::new(), resting: std::collections::VecDeque::new() }
+    }
+
+    fn reclaim(&mut self) {
+        let mut any_empty = false;
+        while let Some(&(stamp, slab, off, len)) = self.resting.front() {
+            if !crate::host::retired_past(stamp) {
+                break;
+            }
+            self.resting.pop_front();
+            if let Some(Some(s)) = self.slabs.get_mut(slab) {
+                s.free.free(off, len);
+                if s.free.free_bytes() == HASH_SLAB_BYTES {
+                    any_empty = true;
+                }
+            }
+        }
+        if any_empty {
+            let mut live = self.slabs.iter().filter(|s| s.is_some()).count();
+            for (idx, slot) in self.slabs.iter_mut().enumerate() {
+                if live <= 1 {
+                    break;
+                }
+                let empty = slot.as_ref().is_some_and(|s| s.free.free_bytes() == HASH_SLAB_BYTES)
+                    && !self.resting.iter().any(|r| r.1 == idx);
+                if empty {
+                    if let Some(slab) = slot.take() {
+                        crate::host::retire_resource(slab.buf);
+                    }
+                    HASH_POOL_BYTES.fetch_sub(HASH_SLAB_BYTES, Ordering::Relaxed);
+                    live -= 1;
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, bytes: u64, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> Option<HashSlice> {
+        self.reclaim();
+        let len = bytes.max(HASH_SLICE_ALIGN).next_multiple_of(HASH_SLICE_ALIGN);
+        if len > HASH_SLAB_BYTES / 2 {
+            let res = make(len)?;
+            let va = unsafe { res.GetGPUVirtualAddress() };
+            return Some(HashSlice::Own { _res: res, va });
+        }
+        let mut order: Vec<(u64, usize)> = self
+            .slabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let free = s.as_ref()?.free.free_bytes();
+                (free >= len).then_some((free, i))
+            })
+            .collect();
+        order.sort_unstable();
+        for (_, i) in order {
+            if let Some(s) = self.slabs[i].as_mut()
+                && let Some(off) = s.free.alloc(len)
+            {
+                return Some(HashSlice::Pooled { slab: i, off, len, va: s.va + off, _res: s.buf.clone() });
+            }
+        }
+        let buf = make(HASH_SLAB_BYTES)?;
+        let va = unsafe { buf.GetGPUVirtualAddress() };
+        let mut free = crate::rtpc::Ranges::new(HASH_SLAB_BYTES);
+        let off = free.alloc(len)?;
+        let slab_entry = HashSlab { buf: buf.clone(), va, free };
+        let idx = match self.slabs.iter().position(Option::is_none) {
+            Some(i) => {
+                self.slabs[i] = Some(slab_entry);
+                i
+            }
+            None => {
+                self.slabs.push(Some(slab_entry));
+                self.slabs.len() - 1
+            }
+        };
+        HASH_POOL_BYTES.fetch_add(HASH_SLAB_BYTES, Ordering::Relaxed);
+        Some(HashSlice::Pooled { slab: idx, off, len, va: va + off, _res: buf })
+    }
+
+    fn give(&mut self, slab: usize, off: u64, len: u64) {
+        self.resting.push_back((crate::host::retire_stamp(), slab, off, len));
+    }
+}
+
+static HASH_POOL: Mutex<HashPoolState> = Mutex::new(HashPoolState::new());
+
+pub(crate) fn reclaim_hash_pool() {
+    if hash_pool_on() {
+        HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).reclaim();
+    }
+}
+
+pub(crate) enum HashSlice {
+    Pooled { slab: usize, off: u64, len: u64, va: u64, _res: ID3D12Resource },
+    Own { _res: ID3D12Resource, va: u64 },
+}
+
+unsafe impl Send for HashSlice {}
+unsafe impl Sync for HashSlice {}
+
+impl HashSlice {
+    fn va(&self) -> u64 {
+        match self {
+            HashSlice::Pooled { va, .. } | HashSlice::Own { va, .. } => *va,
+        }
+    }
+}
+
+impl Drop for HashSlice {
+    fn drop(&mut self) {
+        if let HashSlice::Pooled { slab, off, len, .. } = *self {
+            HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(slab, off, len);
+        }
+    }
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -2893,6 +3042,7 @@ impl Drop for Shadow {
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                CARD_BYTES[2].fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -3198,6 +3348,11 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+fn vram_sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SHADOW_VRAM_SWEEP").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
@@ -3207,7 +3362,11 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if vram_sweep_on() {
+            let vram_ms = crate::host::vram_idle_ms(host().and_then(|h| h.video_memory()));
+            idle_ms = idle_ms.min(vram_ms);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3367,6 +3526,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3489,6 +3649,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3513,6 +3674,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3802,6 +3964,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3859,12 +4022,15 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
@@ -4154,6 +4320,12 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let j = crate::watch::read_journal();
+        let _ = crate::watch::nothing_new as fn(usize, usize, usize, &[u64], u64) -> bool;
+        self.nothing_new_with(address, len, &j)
+    }
+
+    pub(crate) fn nothing_new_with(&self, address: usize, len: usize, j: &crate::watch::JournalRead) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4166,11 +4338,13 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = j.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4638,12 +4812,36 @@ impl Shadow {
     /// title memory (`crate::sparse::direct`): a window made tile by tile
     /// whose shader writes are not merged against the CPU's side, and which
     /// does not send changed words only (both read the CPU's side).
-    fn direct(&self) -> bool {
+    pub(crate) fn direct(&self) -> bool {
         self.card.as_ref().is_some_and(|c| c.sparse.is_some() && !c.kept.load(Ordering::Acquire))
             && !self.changes_only.load(Ordering::Relaxed)
             && crate::sparse::direct()
             && !send_changed()
             && !crate::host::upcheck::on()
+    }
+
+    pub(crate) fn clear_tile(&self, tile: usize) {
+        let tile_from = self.start as usize + tile * crate::sparse::TILE;
+        let tile_to = (tile_from + crate::sparse::TILE).min((self.start + self.len) as usize);
+        if tile_from >= tile_to {
+            return;
+        }
+        let base = self.start as usize / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let first = (tile_from / PAGE).saturating_sub(base);
+        let last = ((tile_to - 1) / PAGE).saturating_sub(base);
+        if first < copied.len() {
+            let end = last.min(copied.len() - 1);
+            for slot in &mut copied[first..=end] {
+                *slot = 0;
+            }
+        }
+        let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in ranged.iter_mut() {
+            if entry.2 != 0 && entry.0 < tile_to && entry.1 > tile_from {
+                *entry = (0, 0, 0);
+            }
+        }
     }
 
     /// Whether the CPU's side does not hold what refreshes noted since it
@@ -4672,10 +4870,9 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<u64>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(HashSlice::va);
         Some((&card.staging, before, card.size))
     }
 
@@ -4785,7 +4982,6 @@ impl Shadow {
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
-    /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
@@ -4797,9 +4993,18 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        let hash_bytes = card_hash_bytes(card.size);
+        *before = if hash_pool_on() {
+            HASH_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(hash_bytes, make)
+        } else {
+            make(hash_bytes).map(|res| {
+                let va = unsafe { res.GetGPUVirtualAddress() };
+                HashSlice::Own { _res: res, va }
+            })
+        };
         if before.is_some() {
-            CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            CARD_BYTES[1].fetch_add(hash_bytes, Ordering::Relaxed);
+            CARD_BYTES[2].fetch_add(1, Ordering::Relaxed);
         }
         before.is_some()
     }
@@ -5268,6 +5473,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5623,12 +5829,6 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `BLACKBEBE_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -5869,7 +6069,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("BLACKBEBE_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let always = *ALWAYS.get_or_init(|| std::env::var_os("BLACKBEBE_MEMORY_CARD_ALWAYS").is_none_or(|v| v != "0"));
+    let room = always || host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     // (Its own buffer in every case: the side shaders see is made below.)
     let (staging, data, reached) = cpu_side(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
@@ -5957,7 +6159,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::inplace::place_for(start, len, true) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -6012,6 +6214,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
+    }
+    if shadow.sparse().is_some() {
+        crate::sparse::register(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());

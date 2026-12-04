@@ -12,8 +12,17 @@ This repository contains no game files.
 
 It is not finished. On the PC it is developed on (GeForce RTX 4070 12 GB,
 32 GB of RAM, 2560x1440) the title starts, loads a save and plays with ray
-tracing on, at about 5 to 15 frames a second in the open world. Known faults:
-low frame rate, texture pop-in, ghosting, and picture errors while driving.
+tracing on, at about 6 to 14 frames a second in the open world (scene at
+1080p, upscaled to 1440p). Known faults: low frame rate, texture pop-in,
+ghosting, and picture errors while driving.
+
+Newest (4 December 2026): the ray-tracing structures are now built natively on
+the PC (the title's own builder is no longer run), which made the card's part
+of a frame many times shorter. A device loss about two minutes into play is
+fixed: shrinking the structures in the background (compaction) is now off by
+default (`BLACKBEBE_RT_COMPACT=1` turns it back on). The card still uses
+somewhat more memory than its budget, and the main processor spends 20 to 50 ms
+a frame preparing work: those are the next things to fix.
 
 ## What you need
 

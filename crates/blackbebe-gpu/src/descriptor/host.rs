@@ -15,7 +15,6 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// Bound dynamic raw views to their host buffer. Set BLACKBEBE_RAW_VIEW_CLAMP=0
-/// to use the requested range without querying the host width.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
@@ -256,7 +255,7 @@ fn spans_quick() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -2741,7 +2740,7 @@ impl HostHeap {
     /// away `AWAY_MS` after it was first found away
     /// (`BLACKBEBE_TEXTURE_AWAY_MS`; 0: at once, as before).
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        const AWAY_MS: u64 = 3000;
+        const AWAY_MS: u64 = 1000;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let wait = *WAIT.get_or_init(|| {
             std::env::var("BLACKBEBE_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
@@ -3560,23 +3559,19 @@ impl HostHeap {
         }
     }
 
+    fn keep_take_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        let slot = self.kept.get(index as usize)?;
+        use windows::core::Interface;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            return None;
+        }
+        std::mem::replace(&mut *slot, resource.cloned())
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.keep_take_ref(index, resource.as_ref()) {
             crate::host::retire_resource(old);
         }
     }
@@ -3742,9 +3737,21 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `BLACKBEBE_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        if let Some(old) = self.constant_at_retiring(index, buffer, gpu, size) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    pub(crate) fn constant_at_retiring(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+    ) -> Option<ID3D12Resource> {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("BLACKBEBE_SLOT_HOLDS").is_none_or(|v| v != "0"));
-        let Some(host) = host() else { return };
+        let host = host()?;
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -3779,8 +3786,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_take_ref(index, holds.then_some(buffer))
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

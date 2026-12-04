@@ -129,8 +129,43 @@ fn faults_all() -> usize {
         n
     })
 }
-/// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+const SWEEP_FAST: usize = 48;
+const LEFT: u64 = 64;
+const LEFT_FAST: u64 = 24;
+
+fn sweep_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_MEMORY_SWEEP_FAST").is_none_or(|v| v != "0"))
+}
+
+fn sweep_frames() -> usize {
+    if sweep_fast() { SWEEP_FAST } else { SWEEP }
+}
+
+fn left_frames() -> u64 {
+    if sweep_fast() { LEFT_FAST } else { LEFT }
+}
+
+fn release() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_MEMORY_RELEASE").is_none_or(|v| v != "0"))
+}
+
+fn left_after(since: u64, frame: u64, there: bool, limit: u64) -> (u64, bool) {
+    if there {
+        (0, false)
+    } else if since == 0 {
+        (frame, false)
+    } else {
+        (since, frame.wrapping_sub(since) >= limit)
+    }
+}
+
+#[cfg(test)]
+fn left(since: u64, frame: u64, there: bool) -> (u64, bool) {
+    left_after(since, frame, there, LEFT)
+}
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -155,6 +190,7 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    left: u64,
 }
 
 /// A packed structure the builder came to.
@@ -194,6 +230,7 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
+    left_all: u64,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -228,6 +265,7 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    left: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -275,6 +313,7 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            left_all: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -421,6 +460,7 @@ impl Memory {
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            crate::upload::release_reserved(at);
             return false;
         };
         self.arenas.push((n, at));
@@ -431,7 +471,7 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false, left: 0 });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
@@ -462,13 +502,42 @@ impl Memory {
         }
     }
 
+    fn unmapped(&mut self, page: u64) -> bool {
+        if !release() {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let there = crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
+            || crate::inplace::pages_shown_at(&[(page * PAGE) as usize])[0].is_some();
+        self.stats.micros += started.elapsed().as_micros() as u64;
+        let frame = self.frame.max(1);
+        let Some(held) = self.pages.get_mut(&page) else {
+            return false;
+        };
+        let (since, gone) = left_after(held.left, frame, there, left_frames());
+        held.left = since;
+        if !gone {
+            return false;
+        }
+        let (copy, at) = (held.copy, held.at);
+        self.pages.remove(&page);
+        self.free.push((copy, at));
+        unsafe { self.entry(page).write_volatile(0) };
+        self.stats.left += 1;
+        self.left_all += 1;
+        true
+    }
+
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
-        for _ in 0..self.order.len().div_ceil(SWEEP) {
+        let sweep = sweep_frames();
+        for _ in 0..self.order.len().div_ceil(sweep) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
             if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+                if !self.unmapped(page) {
+                    self.bring(page, page + 1);
+                }
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
@@ -476,7 +545,7 @@ impl Memory {
                 }
             }
         }
-        for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
+        for _ in 0..self.packed_order.len().div_ceil(sweep) {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
             if !self.packed.contains_key(&address) {
@@ -794,7 +863,9 @@ impl Memory {
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {} of at most {} ({:.1} pages a frame \
-             given a copy after a fault); copies made by address lie: {} MB in the card's own memory, {} MB in the PC's memory read over the bus",
+             given a copy after a fault); copies made by address lie: {} MB in the card's own memory, {} MB in the PC's memory read over the bus; \
+             {} pages given back since the last line because the title had unmapped their memory ({} since the start, {} places free; \
+             BLACKBEBE_MEMORY_RELEASE=0: held for good)",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -820,7 +891,10 @@ impl Memory {
             faults_all(),
             s.made as f64 / frames,
             crate::shadow::by_address_bytes()[0] >> 20,
-            crate::shadow::by_address_bytes()[1] >> 20
+            crate::shadow::by_address_bytes()[1] >> 20,
+            s.left,
+            self.left_all,
+            self.free.len()
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1103,6 +1177,133 @@ pub(crate) fn ready(
     })
 }
 
+pub(crate) fn ready_exact(
+    list: &HostList,
+    heap: &HostHeap,
+    reads: &[(u64, u64)],
+    writes: &[(u64, u64)],
+    packed: &[u64],
+    postbuilds: &[u64],
+) -> Option<Ready> {
+    const MAX_SPAN: u64 = 64 << 20;
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let m = guard.as_mut()?;
+    let frame = crate::frame::current();
+    if m.frame != frame {
+        m.frame = frame;
+        m.refused.clear();
+        m.take_faults();
+        m.look_again();
+        m.report();
+        #[cfg(feature = "diagnostics")]
+        m.trace.look(frame);
+    }
+    while m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    m.stats.uses[1] += 1;
+    for &at in packed {
+        if at < 1 << 32 {
+            continue;
+        }
+        if crate::shadow::in_buffer(at, 1).is_some() {
+            m.ready(at, 1);
+            m.named_in_upload(at);
+        } else if m.possible(at / PAGE) {
+            if let Some((len, _)) = m.packed_at(at) {
+                for page in at / PAGE..=(at + len - 1) / PAGE {
+                    let new = m.copy_of(page).is_none();
+                    if m.map(page)
+                        && new
+                        && let Some(held) = m.pages.get_mut(&page)
+                    {
+                        held.theirs = true;
+                    }
+                }
+                m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
+            }
+            list.defer_host(move || {
+                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.land(at);
+                }
+            });
+            m.bring_up(list);
+        }
+        m.opens(at);
+    }
+    for &(va, bytes) in writes {
+        if va < 1 << 32 {
+            continue;
+        }
+        let len = bytes.clamp(1, MAX_SPAN);
+        m.ready(va, len);
+        let first_page = va / PAGE;
+        let last_page = (va + len - 1) / PAGE;
+        let mut p = first_page;
+        while p <= last_page {
+            m.opens(p * PAGE);
+            if let Some((start, blen)) = crate::shadow::in_buffer(p * PAGE, 1) {
+                p = ((start + blen).div_ceil(PAGE)).max(p + 1);
+            } else {
+                break;
+            }
+        }
+    }
+    for &(va, bytes) in reads {
+        if va < 1 << 32 {
+            continue;
+        }
+        let len = bytes.clamp(1, MAX_SPAN);
+        m.ready(va, len);
+        if crate::shadow::in_buffer(va, 1).is_some() {
+            m.named_in_upload(va);
+        }
+    }
+    for &pb in postbuilds {
+        if pb < 1 << 32 {
+            continue;
+        }
+        if let Some((start, len)) = crate::shadow::in_buffer(pb, 1)
+            && len <= BACK
+        {
+            m.small(list, start, len);
+        }
+        m.opens(pb);
+        m.ready(pb, 8);
+    }
+    let key = std::ptr::from_ref(heap) as usize;
+    let (base, made) = match m.heaps.get(&key) {
+        Some(&run) => run,
+        None => {
+            let base = heap.dynamic(COPIES + 1)?;
+            for n in 0..=COPIES {
+                heap.null_raw_uav_at(base + n);
+            }
+            (base, 0)
+        }
+    };
+    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
+        let (_, len) = shadow.span();
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    }
+    m.heaps.insert(key, (base, m.copies.len() as u32));
+    const READ: usize = usize::MAX - 0x6d;
+    let first_read = list.first_use(READ);
+    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+        m.bring_up(list);
+    }
+    if first_read {
+        list.keep(&m.faults.0);
+    }
+    let directory = &m.directory.1;
+    Some(Ready {
+        directory: directory.gpu(directory.span().0),
+        faults: m.faults.2,
+        base,
+    })
+}
+
 /// `BLACKBEBE_BVH_TRACE=1`: the sizes the builder is asked for (its program of
 /// one thread that stores a structure's compacted size) and when title memory
 /// has them, and the copies to a place of that size.
@@ -1308,6 +1509,22 @@ mod dump {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_is_given_back_only_after_its_memory_stayed_unmapped() {
+        use super::{LEFT, left};
+        assert_eq!(left(0, 500, true), (0, false));
+        assert_eq!(left(400, 500, true), (0, false));
+        assert_eq!(left(0, 500, false), (500, false));
+        assert_eq!(left(500, 500, false), (500, false));
+        assert_eq!(left(500, 500 + LEFT - 1, false), (500, false));
+        assert_eq!(left(500, 500 + LEFT, false), (500, true));
+        assert_eq!(left(500, 500 + 128, false), (500, true));
+        let (since, gone) = left(500, 628, true);
+        assert_eq!((since, gone), (0, false));
+        assert_eq!(left(since, 756, false), (756, false));
+        assert_eq!(left(756, 884, false), (756, true));
+    }
+
     use super::*;
 
     #[test]

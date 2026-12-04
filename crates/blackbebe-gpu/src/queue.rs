@@ -728,6 +728,12 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     signal(this, fence, value)
 }
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush: u32) -> HRESULT {
+    signal(this, fence, value)
+}
+extern "system" fn wait_x(this: This, fence: This, value: u64, _top: *const u8) -> HRESULT {
+    wait(this, fence, value)
+}
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
@@ -1254,7 +1260,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1265,11 +1271,13 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (23, signal_x as *const ()),
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
+    (35, wait_x as *const ()),
 ];
 
 /// Newer titles' queues have two more methods before Signal, which moved
@@ -1283,8 +1291,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); 40] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 40>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1294,8 +1302,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<40> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<40> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1367,6 +1375,9 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+        assert_eq!(new[25], signal_x as *const ());
+        assert_eq!(new[37], wait_x as *const ());
+        assert_eq!(new[17], wait as *const ());
     }
 
     #[test]

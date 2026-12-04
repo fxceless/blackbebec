@@ -141,7 +141,6 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
-    let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
     blackbebe_hle::runtime::set_main_image(image.base());
@@ -246,11 +245,6 @@ pub fn run(
     // PC's ray-tracing structures (BLACKBEBE_RT_NATIVE=1; bound as before otherwise).
     let interposed = blackbebe_hle::modules::rtbuild::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    if execute {
-        let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { blackbebe_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-    }
     // The frame rate (BLACKBEBE_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (blackbebe-gpu), and the title is given
     // the matching rate in place of its setting's 30 (BLACKBEBE_TITLE_FPS
@@ -281,7 +275,7 @@ pub fn run(
     blackbebe_loader::report_crashes();
     blackbebe_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     blackbebe_hle::runtime::use_console_timers();
-    #[cfg(feature = "diagnostics")]
+    #[cfg(windows)]
     diagnostics(&image, &cfg);
     let late = LateDlls {
         host: resolver.host.clone(),
@@ -305,6 +299,11 @@ pub fn run(
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
 /// memory saved on a crash.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn diagnostics(_: &blackbebe_loader::LoadedImage, _: &blackbebe_core::Config) {
+    blackbebe_loader::profile_on_schedule(|| 0);
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &blackbebe_loader::LoadedImage, cfg: &blackbebe_core::Config) {
     blackbebe_loader::dump_stacks_on_schedule();

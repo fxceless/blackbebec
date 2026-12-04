@@ -155,9 +155,6 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 
 /// As [`with_state`], for a call that only changes what the next draw or
 /// dispatch binds, which records nothing until then: not counted as a title
-/// call ([`crate::host::HostList::title_call`]); an indirect execution held
-/// back may still be joined if the binding stays as it was
-/// ([`crate::indirect::merge`]).
 #[cfg(windows)]
 fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     with_state_on(host_list_held(this), this, |_, s| f(s));
@@ -258,9 +255,6 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     Some(list)
 }
 
-/// As [`host_list`], not counted as a title call and recording nothing:
-/// for an indirect execution, which may join the one held back
-/// ([`crate::indirect::merge`]), and for calls that only change the binding
 /// ([`with_binding`]).
 #[cfg(windows)]
 fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {

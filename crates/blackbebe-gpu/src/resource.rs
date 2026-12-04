@@ -1614,6 +1614,205 @@ fn lazy() -> bool {
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_LAZY_TEXTURES").is_none_or(|v| v != "0"))
 }
 
+#[cfg(windows)]
+pub(crate) fn target_sharing() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BLACKBEBE_TARGET_SHARING").is_some_and(|v| v == "count")) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || BUSY.swap(true, Relaxed) {
+        return;
+    }
+    LAST.store(now, Relaxed);
+    let mut noted: Vec<(usize, u64, u64, u64, u64, u32, u32, u32)> = Vec::new();
+    let (mut elsewhere, mut elsewhere_bytes) = (0u64, 0u64);
+    {
+        let all = textures();
+        for &at in all.iter() {
+            let r = unsafe { &*(at as *const Resource) };
+            if r.desc.dimension == BUFFER || fills(&r.desc) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, _)) = made.as_ref() else { continue };
+            let bytes = host.bytes;
+            drop(made);
+            match r.backing {
+                Backing::Address(address) => noted.push((
+                    address as usize,
+                    footprint(&r.desc).map_or(0, |f| f.size),
+                    bytes,
+                    r.host.used.load(Relaxed),
+                    r.desc.width,
+                    r.desc.height,
+                    r.desc.format,
+                    r.desc.flags,
+                )),
+                _ => {
+                    elsewhere += 1;
+                    elsewhere_bytes += bytes;
+                }
+            }
+        }
+    }
+    let frame = crate::frame::current();
+    let _ = std::thread::Builder::new().name("blackbebe-target-sharing".into()).spawn(move || {
+        let n = noted.len();
+        let mut on_page: std::collections::HashMap<(usize, u64), Vec<usize>> = std::collections::HashMap::new();
+        let mut first_page: Vec<Option<(usize, u64)>> = vec![None; n];
+        let (mut no_view, mut no_view_bytes, mut broken, mut larger, mut larger_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        for (i, t) in noted.iter().enumerate() {
+            let pages = crate::inplace::physical(t.0, t.0 + (t.1.max(1) as usize));
+            if pages.iter().all(Option::is_none) {
+                no_view += 1;
+                no_view_bytes += t.2;
+                continue;
+            }
+            first_page[i] = pages[0];
+            let row = pages[0].is_some_and(|(section, offset)| {
+                pages.iter().enumerate().all(|(k, p)| *p == Some((section, offset + (k as u64) * 65536)))
+            });
+            broken += u64::from(!row);
+            if t.2 > t.1.next_multiple_of(65536) {
+                larger += 1;
+                larger_bytes += t.2;
+            }
+            for p in pages.into_iter().flatten() {
+                on_page.entry(p).or_default().push(i);
+            }
+        }
+        let mut group: Vec<usize> = (0..n).collect();
+        fn find(g: &mut [usize], mut i: usize) -> usize {
+            while g[i] != i {
+                g[i] = g[g[i]];
+                i = g[i];
+            }
+            i
+        }
+        for members in on_page.values() {
+            for w in members.windows(2) {
+                let (a, b) = (find(&mut group, w[0]), find(&mut group, w[1]));
+                if a != b {
+                    group[a] = b;
+                }
+            }
+        }
+        let mut groups: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        for i in 0..n {
+            if first_page[i].is_some() {
+                let g = find(&mut group, i);
+                groups.entry(g).or_default().push(i);
+            }
+        }
+        let (mut shared, mut shared_bytes, mut once_bytes, mut same, mut same_bytes, mut together, mut together_bytes) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut largest: Vec<(u64, Vec<usize>)> = Vec::new();
+        let (mut alone, mut alone_bytes) = (0u64, 0u64);
+        for members in groups.values() {
+            let sum: u64 = members.iter().map(|&i| noted[i].2).sum();
+            if members.len() < 2 {
+                alone += 1;
+                alone_bytes += sum;
+                continue;
+            }
+            let most = members.iter().map(|&i| noted[i].2).max().unwrap_or(0);
+            shared += members.len() as u64;
+            shared_bytes += sum;
+            once_bytes += most;
+            let exact = members.iter().all(|&i| first_page[i] == first_page[members[0]] && noted[i].1 == noted[members[0]].1);
+            if exact {
+                same += members.len() as u64;
+                same_bytes += sum - most;
+            }
+            let lately = members.iter().filter(|&&i| (noted[i].3 >> 32) + 1 >= frame).count();
+            if lately >= 2 {
+                together += members.len() as u64;
+                together_bytes += sum - most;
+            }
+            largest.push((sum - most, members.clone()));
+        }
+        largest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut by_count = [0u64; 5];
+        let mut by_section: std::collections::BTreeMap<usize, [u64; 2]> = std::collections::BTreeMap::new();
+        for (page, members) in &on_page {
+            by_count[members.len().min(4)] += 1;
+            let s = by_section.entry(page.0).or_default();
+            s[0] += 1;
+            s[1] += members.len() as u64;
+        }
+        let distinct: u64 = on_page.len() as u64;
+        let counted: u64 = on_page.values().map(|m| m.len() as u64).sum();
+        let sections: Vec<String> =
+            by_section.iter().map(|(section, c)| format!("section {section:#x}: {} MB of pages under {} MB of copies", c[0] >> 4, c[1] >> 4)).collect();
+        tracing::info!(
+            "render targets against the title's pages, by page, frame {frame}: the copies at title addresses with views cover {} MB of physical pages; counted              once for each copy lying on them that is {} MB = {} MB MORE THAN THE PAGES THEMSELVES; pages under one copy {} MB, under two {} MB, under              three {} MB, under four or more {} MB; {}",
+            distinct >> 4,
+            counted >> 4,
+            (counted - distinct) >> 4,
+            by_count[1] >> 4,
+            by_count[2] >> 4,
+            by_count[3] >> 4,
+            by_count[4] >> 4,
+            sections.join("; ")
+        );
+        tracing::info!(
+            "render targets against the title's pages (BLACKBEBE_TARGET_SHARING=count), frame {frame}: {} host copies the host renders to or writes at title \
+             addresses = {} MB ({} more = {} MB not at a title address; {} = {} MB at addresses no view shows); {} = {} MB lie alone on their pages; \
+             {} = {} MB SHARE PAGES with another, in {} groups: one of each group would be {} MB = {} MB HELD MORE THAN ONCE; of that {} MB in groups \
+             on the very same pages ({} copies), {} MB in groups of which two were asked for in the last two frames ({} copies); {} copies have pages \
+             not in a row; {} = {} MB are larger on the host than in title memory",
+            n,
+            noted.iter().map(|t| t.2).sum::<u64>() >> 20,
+            elsewhere,
+            elsewhere_bytes >> 20,
+            no_view,
+            no_view_bytes >> 20,
+            alone,
+            alone_bytes >> 20,
+            shared,
+            shared_bytes >> 20,
+            largest.len(),
+            once_bytes >> 20,
+            (shared_bytes - once_bytes) >> 20,
+            same_bytes >> 20,
+            same,
+            together_bytes >> 20,
+            together,
+            broken,
+            larger,
+            larger_bytes >> 20
+        );
+        for (saved, members) in largest.iter().take(8) {
+            let said: Vec<String> = members
+                .iter()
+                .take(8)
+                .map(|&i| {
+                    let t = &noted[i];
+                    format!(
+                        "{}x{} f{} flags {:#x} at {:#x} page {:?} title {} KiB host {} KiB frame {}",
+                        t.4,
+                        t.5,
+                        t.6,
+                        t.7,
+                        t.0,
+                        first_page[i].map(|p| p.1 >> 16),
+                        t.1 >> 10,
+                        t.2 >> 10,
+                        t.3 >> 32
+                    )
+                })
+                .collect();
+            tracing::info!("render targets against the title's pages: a group of {} holding {} MB more than once: {}", members.len(), saved >> 20, said.join(" | "));
+        }
+        BUSY.store(false, Relaxed);
+    });
+}
+
 /// Whether a texture described by `desc` takes its contents from title
 /// memory: one the host neither renders to nor writes (no target, depth or
 /// unordered access flag). Its host copy can be made again from that
@@ -1866,14 +2065,14 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("BLACKBEBE_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(2176 << 20, |mb| mb.min(8192) << 20)
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("BLACKBEBE_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(5_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -2251,11 +2450,17 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("BLACKBEBE_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, made)| {
+            crate::host::long_ago(*at, 1000, IDLE_FRAMES)
+                && std::sync::Arc::strong_count(&made.0) == 1
+                && crate::host::references(&made.0.texture) == 1
+                && made.1.as_ref().is_none_or(|t| {
+                    std::sync::Arc::strong_count(t) == 1
+                        && crate::host::references(&t.colour.texture) == 1
+                })
+        });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -2279,9 +2484,80 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    let began = std::time::Instant::now();
+    static EVICT_UNMAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EVICT_UNMAPPED.get_or_init(|| std::env::var_os("BLACKBEBE_EVICT_UNMAPPED").is_none_or(|v| v != "0")) {
+        const UNMAPPED_IDLE_MS: u64 = 500;
+        const UNMAPPED_PROBES: usize = 2048;
+        static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let start_at = if most != u64::MAX { 0 } else { UNMAPPED_FROM.load(Relaxed) };
+        let max_probes = if most != u64::MAX { usize::MAX } else { UNMAPPED_PROBES };
+        let mut probed = 0usize;
+        let mut reached_end = true;
+        for &at in all.range(start_at..) {
+            if probed >= max_probes {
+                UNMAPPED_FROM.store(at, Relaxed);
+                reached_end = false;
+                break;
+            }
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0
+                || !fills(&r.desc)
+                || !r.host.placed.load(Relaxed)
+                || !crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let candidate = {
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                made.as_ref().is_some_and(|(host, _)| {
+                    std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                })
+            };
+            if !candidate {
+                continue;
+            }
+            probed += 1;
+            if crate::texture::committed(r.data().cast_const(), 1) {
+                continue;
+            }
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let still_idle = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), UNMAPPED_IDLE_MS, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if still_idle {
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
+        }
+        if reached_end {
+            UNMAPPED_FROM.store(0, Relaxed);
+        }
+    }
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if most != u64::MAX && bytes < most {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -2308,7 +2584,6 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2784,6 +3059,8 @@ fn host_texture_as(
         // the card's memory ahead of what it only reads.
         if !reserved && d.flags & 7 != 0 {
             crate::host::keep_first(&host.device, t);
+        } else if !reserved && fills(desc) {
+            crate::host::keep_low(&host.device, t);
         }
     }
     texture

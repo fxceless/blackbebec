@@ -133,6 +133,36 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("BLACKBEBE_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
+fn remap_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_REMAP_WAKE").is_none_or(|v| v != "0"))
+}
+
+const ARRIVED_PIECE: u32 = 20;
+
+static ARRIVED: [std::sync::atomic::AtomicU64; 1 << 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 14];
+
+fn arrived_slots(at: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = at >> ARRIVED_PIECE;
+    let last = at.saturating_add(len.max(1) - 1) >> ARRIVED_PIECE;
+    let n = (last - first + 1).min(ARRIVED.len());
+    (first..first + n).map(|piece| piece & (ARRIVED.len() - 1))
+}
+
+pub(crate) fn pages_arrived(at: usize, len: usize) {
+    if len == 0 || !remap_wake() {
+        return;
+    }
+    let stamp = crate::frame::current() + 1;
+    for slot in arrived_slots(at, len) {
+        ARRIVED[slot].fetch_max(stamp, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn arrived_since(at: usize, len: usize, frame: u64) -> bool {
+    remap_wake() && arrived_slots(at, len).any(|slot| ARRIVED[slot].load(std::sync::atomic::Ordering::Relaxed) > frame)
+}
+
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
 unsafe impl Send for Staging {}
@@ -1542,11 +1572,12 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if !exact
+                && last.partial.is_some_and(|at| {
+                    frame < at + 30 && !(frame > at && arrived_since(self.memory as usize, size, at))
+                })
+            {
                 return 0;
             }
             last.partial = Some(frame);
@@ -2365,6 +2396,25 @@ mod title_memory_tests {
 }
 
 /// [`claim_upload`] (ported from an earlier build).
+#[cfg(test)]
+mod arrived_tests {
+    use super::{arrived_since, arrived_slots, pages_arrived};
+
+    #[test]
+    fn pages_arriving_wake_only_textures_they_lie_in() {
+        const AT: usize = 0x7f3_4560_0000;
+        let frame = crate::frame::current();
+        assert!(!arrived_since(AT, 3 << 20, frame));
+        pages_arrived(AT + (1 << 20) + 0x1000, 0x2000);
+        assert!(arrived_since(AT, 3 << 20, frame));
+        assert!(!arrived_since(AT, 1 << 20, frame), "the piece before is untouched");
+        assert!(!arrived_since(AT + (1 << 20), 1 << 20, frame + 1), "older than the last read");
+        assert_eq!(arrived_slots(AT, 3 << 20).count(), 3);
+        assert_eq!(arrived_slots(AT, 1).count(), 1);
+        assert_eq!(arrived_slots(0, usize::MAX).count(), 1 << 14);
+    }
+}
+
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;
